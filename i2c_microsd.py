@@ -19,7 +19,7 @@ Usage::
 from machine import I2C  # noqa: F401 - re-exported for convenience
 import time
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 DEFAULT_ADDRESS = 0x6E
 
@@ -789,7 +789,7 @@ class I2CmicroSD:
             return []
 
         buf = bytearray()
-        deadline = time.monotonic() + 30.0
+        deadline = time.ticks_ms() + 30000
         while True:
             st = self.read_status()
             if st is None:
@@ -804,7 +804,7 @@ class I2CmicroSD:
                     buf += data
             if LIST_END in buf or st.state == ST_COMPLETE:
                 break
-            if time.monotonic() > deadline:
+            if time.ticks_diff(deadline, time.ticks_ms()) <= 0:
                 self.last_error = MicroSDExpError.TIMEOUT
                 break
             time.sleep_ms(self.poll_ms)
