@@ -2,6 +2,75 @@
 
 All notable changes to the MicroPython port are documented here.
 
+## [1.0.6] - 2026-12-05
+
+### Fixed
+
+- **`version()` raised `AttributeError` on builds without `str.splitlines`.**
+  The banner check called `text.splitlines()`, which the ESP8266 build does not
+  implement, so the call died with `AttributeError: 'str' object has no
+  attribute 'splitlines'` instead of returning the banner. It now normalises
+  CR/CRLF and uses `split("
+")`, which every build provides.
+
+## [1.0.5] - 2026-12-05
+
+### Fixed
+
+- **A bitmap-A bit above 15 could be answered from bitmap B.** `supports()`
+  picks the bitmap from the mask magnitude, and bitmap A's bits 24-27 are
+  numerically bitmap B's 8-11, so `supports(1 << 24)` tested B8 (`EXFAT`) and
+  `supports(caps.FILE_CRC32_RESULT)` would have answered `NEO_LOOP`. Measured in
+  hardware testing: an A24-only frame returned false, a B8-only frame returned true, and
+  the module's own frame lost `COPY_PROGRESS` (A27) to reserved B11.
+
+### Added
+
+- **`supports_a()` / `supports_b()`.** Bitmap A bits 16..31 are named
+  by `supports_a(1 << 24)` etc.; `supports_b(1 << 8)` reaches
+  bitmap B without the `1<<16` offset. `supports()`
+  keeps its behaviour (A 0..15, B 16..31) so existing scripts run unchanged.
+
+## [1.0.4] - 2026-12-05
+
+### Fixed
+
+- **The capability example told the right story about the wrong bits.**
+  `ex2_capabilities.py` now names `UTF8_NAMES` (bit 22) and `NEO_LOOP` (bit 26)
+  and says plainly that UTF-8 reads "no" on every firmware to date. Firmware up
+  to v18.12.80 advertised `NEO_LOOP` on bit 22 and a UTF-8 path it could
+  not open; v18.12.81 and v19.9.2 publish `NEO_LOOP` on bit 26
+  and leave bit 22 clear (N-002). No driver behaviour changed: `supports()` was
+  and remains advisory, and the `0x0F` banner identifies the firmware.
+
+## [1.0.3] - 2026-12-04
+
+### Fixed
+
+- **`list_dir()` no longer raises `NotImplementedError` on hardware.**
+  The end-of-stream test was `LIST_END in buf` with `LIST_END = 0xFF`, which
+  CPython accepts and MicroPython rejects for an integer tested against a
+  `bytearray`, so a listing aborted at the terminator after a completed 64 KiB
+  round trip. It is now `buf.find(b"\\xff")`. No desktop test can catch this
+  class, because CPython implements int-in-bytes; the hardware run is the guard.
+- **A failed STATUS pre-read no longer reads as a completed operation.** Four
+  sites baselined `op_done` with `0` when the STATUS read returned `None`, which
+  let a later nonzero `op_done` satisfy the wait and turn a transient bus error
+  into a false success. `_op_done_before()` returns `None` and every caller now
+  aborts instead of submitting.
+- **Timeouts scale with the bus clock.** `_wait_op()` defaulted to 5000 ms no
+  matter what `scl_hz` was, so a 10 kHz bus timed out on operations that were
+  still progressing. `bus_hz()` reads `i2c.freq()` when the driver exposes it and
+  `scale_timeout()` implements protocol reference §8 — `base * 100000 / scl_hz`,
+  never shorter than `base`, doubled below 50 kHz, capped at 120 s. The wait,
+  the read drain, `sync()` and the listing drain use it; `format()` keeps its
+  own unscaled 300 s budget.
+
+### Changed
+
+- `reboot()` sends `CMD_REBOOT` instead of a literal `0x2F`, and the unused
+  `MicroSDExpFile.nil` attribute is gone.
+
 ## [1.0.2] - 2026-12-04
 
 ### Fixed
