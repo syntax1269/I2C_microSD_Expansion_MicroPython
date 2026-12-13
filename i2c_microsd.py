@@ -19,7 +19,7 @@ Usage::
 from machine import I2C  # noqa: F401 - re-exported for convenience
 import time
 
-__version__ = "1.0.6"
+__version__ = "1.0.8"
 
 DEFAULT_ADDRESS = 0x6E
 
@@ -355,15 +355,20 @@ class I2CmicroSD:
         #    the only path that works on MicroPython ESP32 hardware I2C.
         #  * writeto(..., stop=False) + readfrom() is an explicit repeated
         #    START and works on SoftI2C (readfrom_mem fails there).
-        # Probe once, then stick to the working path.
+        # Probe once, then stick to the working path. An OSError is not proof
+        # that the host lacks readfrom_mem: during the begin() scan it usually
+        # means no device answered at this address. Disabling the mem path
+        # there would hide the module at its real address.
         if self._mem_reads is not False:
             try:
                 data = self.i2c.readfrom_mem(self.address, cmd, n, addrsize=8)
                 self._mem_reads = True
                 self.last_error = MicroSDExpError.OK
                 return bytes(data[:n])
-            except (AttributeError, TypeError, OSError):
+            except (AttributeError, TypeError):
                 self._mem_reads = False
+            except OSError:
+                pass
 
         if not self._write(cmd, None, False):
             return None
@@ -373,6 +378,9 @@ class I2CmicroSD:
         except OSError:
             self.last_error = MicroSDExpError.NO_MODULE
             return None
+        if self._mem_reads is None:
+            self._mem_reads = False  # the fallback is the path this host needs
+        self.last_error = MicroSDExpError.OK
         return bytes(buf)
 
     def read_status(self):
@@ -430,16 +438,42 @@ class I2CmicroSD:
         return bool(self._caps.features_b & bit)
 
     # ---- lifecycle --------------------------------------------------------
+    def _plausible(self):
+        """True only for a module that answers like one.
+
+        The predicate the ESPHome port uses: rev 2, state and error inside
+        the protocol's bounds, then a banner that starts with 'v' and a
+        digit and names the product. Any other device that answers twelve
+        bytes is not adopted.
+        """
+        st = self.read_status()
+        if (st is None or st.rev != 2 or st.state > ST_OVERFLOW or
+                st.error > ST_ERR_OVERFLOW):
+            return False
+        b = self.firmware_banner()
+        return (len(b) > 1 and b[0] == "v" and
+                "0" <= b[1] <= "9" and "microSD" in b)
+
     def begin(self):
         self._caps_ok = False     # a power cycle invalidates the cache
-        st = self.read_status()
-        if st is None or st.rev != 2:
-            self.last_error = MicroSDExpError.NO_MODULE
-            return False
-        saved = self.last_error
-        self._query_capabilities()  # NACK on old firmware is non-fatal
-        self.last_error = saved
-        return True
+        saved_addr = self.address
+        if self._plausible():
+            self._query_capabilities()  # NACK on old firmware is non-fatal
+            self.last_error = MicroSDExpError.OK
+            return True
+        # The module may have been re-addressed in a previous session: step
+        # through the host-settable range the way set_address() does.
+        for addr in range(0x6A, 0x70):
+            if addr == saved_addr:
+                continue
+            self.address = addr
+            if self._plausible():
+                self._query_capabilities()  # NACK on old firmware is non-fatal
+                self.last_error = MicroSDExpError.OK
+                return True
+        self.address = saved_addr
+        self.last_error = MicroSDExpError.NO_MODULE
+        return False
 
     def card_present(self):
         b = self._read(CMD_CARD_PRESENT, 1)
@@ -456,7 +490,7 @@ class I2CmicroSD:
         compares against the value read *before* submitting. Returns ``None``
         when that pre-read fails: substituting 0 would let a later nonzero
         ``op_done`` look like THIS operation's completion, turning a transient
-        read error into a false success (D1).
+        read error into a false success.
         """
         st = self.read_status()
         if st is None:
@@ -584,6 +618,9 @@ class I2CmicroSD:
             return 0
         if not self._file_open:
             self.last_error = MicroSDExpError.NO_FILE
+            return 0
+        if self._read_started:
+            self.last_error = MicroSDExpError.INVALID  # read handle is write-only
             return 0
         data = bytes(data)
         if self._append_mode:
@@ -863,6 +900,7 @@ class I2CmicroSD:
             return []
 
         buf = bytearray()
+        err = 0
         deadline = time.ticks_ms() + self.scale_timeout(COMMIT_TIMEOUT_MS)
         while True:
             st = self.read_status()
@@ -870,7 +908,7 @@ class I2CmicroSD:
                 time.sleep_ms(self.poll_ms)
                 continue
             if st.state == ST_ERROR:
-                self.last_error = MicroSDExpError.CARD_ERR
+                err = MicroSDExpError.CARD_ERR
                 break
             if st.tx_avail > 0:
                 data = self._read(CMD_READ, min(st.tx_avail, 256))
@@ -879,7 +917,7 @@ class I2CmicroSD:
             if buf.find(LIST_END_BYTE) >= 0 or st.state == ST_COMPLETE:
                 break
             if time.ticks_diff(deadline, time.ticks_ms()) <= 0:
-                self.last_error = MicroSDExpError.TIMEOUT
+                err = MicroSDExpError.TIMEOUT
                 break
             time.sleep_ms(self.poll_ms)
 
@@ -908,7 +946,9 @@ class I2CmicroSD:
             entries.append(DirEntry(is_dir=is_dir, name=name,
                                     size=0 if is_dir else size))
             i = j + 4
-        self.last_error = MicroSDExpError.OK
+        # A card error or a budget expiry during the drain is not a clean
+        # listing: keep the error and return the entries parsed so far.
+        self.last_error = err if err else MicroSDExpError.OK
         return entries
 
     # ---- identity and card info --------------------------------------------------
@@ -1015,7 +1055,7 @@ class I2CmicroSD:
         if pin not in commands:
             self.last_error = MicroSDExpError.INVALID
             return 0xFFFF
-        b = self._read(commands[pin], 3)
+        b = self._read(commands[pin], 2)
         if b is None or len(b) < 2 or (b[0] == 0xFF and b[1] == 0xFF):
             self.last_error = MicroSDExpError.INVALID
             return 0xFFFF
@@ -1177,9 +1217,14 @@ class I2CmicroSD:
             self.last_error = MicroSDExpError.INVALID
             return False
         if self._pin_last_mode.get(pin) == mode:
+            self.last_error = MicroSDExpError.OK  # the no-op is still a success
             return True
+        if not self._write(cmd, bytes([mode & 0xFF])):
+            return False
+        # Cache only a confirmed ACK. A NACK (busy bit-bang engine, bus glitch,
+        # module rebooting) must leave the cache alone so the next call retries.
         self._pin_last_mode[pin] = mode
-        return self._write(cmd, bytes([mode & 0xFF]))
+        return True
 
     def save_pin_mode(self):
         """Persist the configured pin modes + I2C address to module EEPROM."""
@@ -1379,6 +1424,9 @@ class I2CmicroSD:
         if not data or not self._file_open or self._async_pending:
             if not self._file_open:
                 self.last_error = MicroSDExpError.NO_FILE
+            return 0
+        if self._read_started:
+            self.last_error = MicroSDExpError.INVALID  # read handle is write-only
             return 0
         if self._append_mode:
             self.last_error = MicroSDExpError.INVALID

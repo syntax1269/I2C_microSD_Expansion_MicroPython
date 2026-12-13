@@ -114,10 +114,18 @@ def test_failed_open_sends_close_and_preserves_error():
 class _FakeBus:
     """Configurable fake bus: records writes, serves canned readfrom_mem."""
 
-    def __init__(self, responses=None, status_seq=None):
+    def __init__(self, responses=None, status_seq=None, nack_cmds=None):
         self.writes = []
-        self.responses = responses or {}
+        self.responses = dict(responses or {})
+        # begin() now asks for the banner as part of its probe.
+        self.responses.setdefault(
+            CMD_VERSION,
+            b"v18.10.0\nI2C microSD Expansion\n"
+            b"Copyright (C) 2026 syntax1269@gmail.com\x00",
+        )
         self.status_seq = status_seq or []
+        # Command bytes to refuse once, so a NACK can be injected at one call.
+        self.nack_cmds = list(nack_cmds or [])
 
     def readfrom_mem(self, addr, cmd, n, addrsize=8):
         if cmd == CMD_STATUS and self.status_seq:
@@ -132,6 +140,9 @@ class _FakeBus:
         return bytes(resp[:n])
 
     def writeto(self, addr, data, stop=True):
+        if data and data[0] in self.nack_cmds:
+            self.nack_cmds.remove(data[0])
+            raise OSError(5, "NACK injected")
         self.writes.append(bytes(data))
         return len(data)
 
@@ -299,14 +310,57 @@ def test_list_dir_parses_stream():
     assert entries[1].is_dir is True
 
 
+def test_pin_mode_retries_after_nack():
+    """A NACKed mode change must not poison the dedup cache."""
+    bus = _FakeBus(nack_cmds=[CMD_PA5_SET_MODE])
+    sd = I2CmicroSD(bus)
+    assert sd.set_pin_mode(PIN_PA5, PIN_MODE_PWM_OUTPUT) is False
+    # The retry must reach the bus, not short-circuit on the failed apply.
+    assert sd.set_pin_mode(PIN_PA5, PIN_MODE_PWM_OUTPUT) is True
+    assert [w for w in bus.writes
+            if w[0] == CMD_PA5_SET_MODE] == [bytes([CMD_PA5_SET_MODE,
+                                                    PIN_MODE_PWM_OUTPUT])]
+
+
 def test_set_pin_mode_dedup():
     bus = _FakeBus()
     sd = I2CmicroSD(bus)
     assert sd.set_pin_mode(PIN_PA5, 0)
     assert sd.set_pin_mode(PIN_PA5, 0)  # redundant: library-side no-op
     assert [w for w in bus.writes if w[0] == CMD_PA5_SET_MODE].__len__() == 1
+    sd.last_error = MicroSDExpError.TIMEOUT
+    assert sd.set_pin_mode(PIN_PA5, 0)
+    assert sd.last_error == MicroSDExpError.OK
     assert sd.set_pin_mode(PIN_PA5, 1)
     assert len([w for w in bus.writes if w[0] == CMD_PA5_SET_MODE]) == 2
+
+
+def test_adc_requests_two_bytes():
+    bus = _FakeBus()
+    sd = I2CmicroSD(bus)
+    sizes = []
+    orig = bus.readfrom_mem
+
+    def recorded(addr, cmd, n, addrsize=8):
+        if cmd == i2c_microsd.CMD_ADC_READ_PA5:
+            sizes.append(n)
+        return orig(addr, cmd, n, addrsize=addrsize)
+
+    bus.readfrom_mem = recorded
+    sd.adc_pa5()
+    assert sizes == [2], sizes
+
+
+def test_write_on_read_handle_is_rejected():
+    bus = _FakeBus()
+    sd = I2CmicroSD(bus)
+    sd._file_open = True
+    sd._read_started = True
+    sd._append_mode = False
+    assert sd.write(b"x") == 0
+    assert sd.last_error == MicroSDExpError.INVALID, sd.last_error
+    assert sd.write_now(b"x") == 0
+    assert sd.last_error == MicroSDExpError.INVALID, sd.last_error
 
 
 class _CommitBus:
@@ -438,7 +492,7 @@ def test_error_slot_needs_no_instance_dict():
 
 
 class _DeadStatusBus:
-    """STATUS reads raise, as a transient bus error does on hardware (D1)."""
+    """STATUS reads raise, as a transient bus error does on hardware."""
 
     def __init__(self):
         self.writes = []
@@ -458,7 +512,7 @@ class _DeadStatusBus:
 
 
 def test_status_preread_failure_aborts_instead_of_using_zero():
-    """D1: no baseline means no submission, never a guessed op_done = 0."""
+    """No baseline means no submission, never a guessed op_done = 0."""
     bus = _DeadStatusBus()
     sd = I2CmicroSD(bus)
     assert sd._op_done_before() is None
@@ -472,7 +526,7 @@ def test_status_preread_failure_aborts_instead_of_using_zero():
 
 
 def test_timeout_scales_with_bus_clock():
-    """D5: protocol section 8 scaling - floor at base, 2x under 50 kHz, 120 s cap."""
+    """Protocol section 8 scaling - floor at base, 2x under 50 kHz, 120 s cap."""
 
     class _ClockBus:
         def __init__(self, hz):
@@ -486,6 +540,81 @@ def test_timeout_scales_with_bus_clock():
     assert I2CmicroSD(_ClockBus(40000)).scale_timeout(15000) == 37500
     assert I2CmicroSD(_ClockBus(10000)).scale_timeout(15000) == 120000
     assert I2CmicroSD(object()).scale_timeout(15000) == 15000  # no freq(): unscaled
+
+
+class _AddrBus(_FakeBus):
+    """A bus where only one address answers, for the scan test."""
+
+    def __init__(self, live, **kwargs):
+        kwargs.setdefault("status_seq", [_status_frame()])
+        super().__init__(**kwargs)
+        self.live = live
+
+    def readfrom_mem(self, addr, cmd, n, addrsize=8):
+        if addr != self.live:
+            return b""  # a short read, so the driver keeps its mem-read path
+        return super().readfrom_mem(addr, cmd, n, addrsize)
+
+
+def test_begin_finds_moved_module():
+    """A module at 0x6C is found from a driver bound to 0x6E."""
+    sd = I2CmicroSD(_AddrBus(0x6C))
+    assert sd.begin(), sd.last_error
+    assert sd.address == 0x6C, hex(sd.address)
+
+
+class _NackAddrBus(_FakeBus):
+    """A bus where a wrong address raises OSError, as hardware I2C does."""
+
+    def __init__(self, live, **kwargs):
+        kwargs.setdefault("status_seq", [_status_frame()])
+        super().__init__(**kwargs)
+        self.live = live
+
+    def readfrom_mem(self, addr, cmd, n, addrsize=8):
+        if addr != self.live:
+            raise OSError(19)  # ENODEV
+        return super().readfrom_mem(addr, cmd, n, addrsize)
+
+    def writeto(self, addr, data, stop=True):
+        if addr != self.live:
+            raise OSError(19)
+        return super().writeto(addr, data, stop)
+
+    def readfrom_into(self, addr, buf):
+        # The hardware fallback has no repeated START; it must not rescue a
+        # driver that lost the mem path after a wrong-address NACK.
+        raise OSError(19)
+
+
+def test_begin_finds_module_after_nack_scan():
+    """A NACK at a wrong address must not disable the mem-read path."""
+    sd = I2CmicroSD(_NackAddrBus(0x6E), address=0x6A)
+    assert sd.begin(), sd.last_error
+    assert sd.address == 0x6E, hex(sd.address)
+
+
+def test_begin_rejects_bad_banner():
+    """Rev 2 alone is not enough; the banner must name the product."""
+    bus = _FakeBus(
+        status_seq=[_status_frame()],
+        responses={CMD_VERSION: b"v9.9.9\nSome other device\x00"},
+    )
+    sd = I2CmicroSD(bus)
+    assert not sd.begin()
+    assert sd.last_error == MicroSDExpError.NO_MODULE
+
+
+def test_list_dir_drain_error_is_not_cleared():
+    """A card error during the LIST_DIR drain must survive the parse."""
+    bus = _FakeBus(status_seq=[
+        _status_frame(op_done=4, state=0),
+        _status_frame(op_done=5, state=5),          # wait_op sees the completion
+        _status_frame(op_done=5, state=6, error=3),  # drain sees ST_ERROR
+    ])
+    sd = I2CmicroSD(bus)
+    assert sd.list_dir("/") == []
+    assert sd.last_error == MicroSDExpError.CARD_ERR
 
 
 if __name__ == "__main__":

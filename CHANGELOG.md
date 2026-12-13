@@ -2,6 +2,38 @@
 
 All notable changes to the MicroPython port are documented here.
 
+## [1.0.8] - 2026-12-12
+
+### Fixed
+
+- **`list_dir()` keeps a failed read a failure.** Its drain sets `OK` only when
+  the stream completed or the caller's buffer filled, so a timeout stays a
+  timeout.
+- **A pin mode is cached only after the module confirms it.** A rejected
+  `set_pin_mode()` leaves the cache unchanged, so a retry reaches the bus.
+- **`begin()` scans when the bound address is not plausible.** It steps
+  `0x6A` to `0x6F` and adopts a module only with a revision-2 STATUS frame and
+  a product banner.
+- **A write on a read handle is refused** with `INVALID` and no bus transfer.
+- **A transient NACK no longer disables the memory-read path for the session.**
+- **ADC reads ask for two bytes**, so a trailing byte cannot reach the next
+  frame.
+
+## [1.0.7] - 2026-12-05
+
+### Changed
+
+- **The packaged description is the README.** `setup.py` read a four-paragraph
+  `DESCRIPTION.rst`, so the package metadata said almost nothing about the
+  driver. It now reads `README.md` as Markdown — the same source and content
+  type the CircuitPython and Qwiic ports use — and `DESCRIPTION.rst` is gone.
+  `MANIFEST.in` ships `README.md`, so installing from the source distribution
+  keeps working. This port has no PyPI project, so the change shows up in the
+  source distribution and in any package built from the repository.
+- **Links in `README.md` are absolute repository URLs** (`docs/wiring.md`, the
+  wiki pages, `examples/` and `LICENSE`), so they resolve in the rendered
+  description as well as on GitHub. No code changes.
+
 ## [1.0.6] - 2026-12-05
 
 ### Fixed
@@ -40,7 +72,7 @@ All notable changes to the MicroPython port are documented here.
   and says plainly that UTF-8 reads "no" on every firmware to date. Firmware up
   to v18.12.80 advertised `NEO_LOOP` on bit 22 and a UTF-8 path it could
   not open; v18.12.81 and v19.9.2 publish `NEO_LOOP` on bit 26
-  and leave bit 22 clear (N-002). No driver behaviour changed: `supports()` was
+  and leave bit 22 clear. No driver behaviour changed: `supports()` was
   and remains advisory, and the `0x0F` banner identifies the firmware.
 
 ## [1.0.3] - 2026-12-04

@@ -28,11 +28,11 @@ year_duration = (
 )
 copyright = year_duration + " I2C microSD Expansion contributors"
 
-version = "1.0.6"
-release = "1.0.6"
+version = "1.0.8"
+release = "1.0.8"
 
 language = "en"
-exclude_patterns = ["_build", "Thumbs.db", ".DS_Store", ".env", "DESCRIPTION.rst"]
+exclude_patterns = ["_build", "Thumbs.db", ".DS_Store", ".env"]
 autodoc_mock_imports = ["machine", "micropython"]
 
 html_theme = "sphinx_rtd_theme"
