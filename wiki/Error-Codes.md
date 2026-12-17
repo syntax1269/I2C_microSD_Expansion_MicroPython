@@ -17,6 +17,7 @@
 | 8 | `TIMEOUT` | Operation timed out |
 | 9 | `NO_CARD` | No card inserted |
 | 10 | `UNSUPPORTED` | Module does not implement the command |
+| 11 | `WRONG_MODE` | Module storage mode does not permit this call |
 
 `last_error` reports the most recent call. `UNSUPPORTED` is expected on older
 firmware that NACKs `CAPABILITIES (0x45)`; it is deliberately distinct from
@@ -61,3 +62,5 @@ maps it to `NO_MODULE`. Common causes:
 | `OPEN_FAIL` | Bad path or no card | Check path syntax and `card_present()` |
 | `CARD_ERR` on write | Card full / removed / write fault | Check free space and card seating |
 | `TIMEOUT` on `sync()` | Host paused > 5 s; module auto-closed | Re-open and re-write the chunk |
+| Card not mounted / exFAT not accepted | Unformatted card or firmware without exFAT support | Call `format(0)`, or `format(2)` with exFAT firmware and a card of at least 512 MiB |
+| `INVALID` on `set_pin_mode()` / `pwm_write()` / `adc_pin()` | Pin is absent or does not advertise that mode | Check `pin_supports_mode(pin, mode)`; PA6/PA7 have no PWM, PA0 is digital-only, PA1 has no analog input |

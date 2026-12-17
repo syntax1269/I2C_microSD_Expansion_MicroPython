@@ -148,7 +148,19 @@ Main class
    .. method:: pin_mode(pin_id) / pin_modes()
 
       Current mode of one or all expansion pins. ``0xFF`` means the pin is
-      absent on this module.
+      absent on this module. ``pin_modes()`` keys use the name scheme from the
+      capability frame: PA5, PB2, PB3, PA0, PA1, PA4 on scheme 0; PA5, PA6,
+      PA7, PA0, PA1, PA4 on scheme 1.
+
+   .. method:: pin_names() / pin_name(pin_id)
+   .. method:: pin_mode_mask(pin_id) / pin_supports_mode(pin_id, mode)
+
+      Resolve the pin metadata from the capability frame (bytes 23–29).
+      ``pin_mode_mask()`` returns the five-bit valid-mode mask for a logical
+      pin ID; ``pin_supports_mode()`` is true when that bit is set. A
+      pre-extension frame with all masks zero falls back by
+      ``expansion_pin_count``. Without the capability command, the driver keeps
+      a usable baseline table.
 
    .. method:: volume_name()
 
@@ -157,7 +169,10 @@ Main class
    .. method:: temperature_k() / adc_pin(pin) / adc_pa5()
 
       Die temperature in whole kelvin and raw 12-bit ADC words. Both use
-      ``0xFFFF`` as their error sentinel.
+      ``0xFFFF`` as their error sentinel. ``adc_pin()`` accepts PA5 and PA4,
+      only when the pin advertises analog input and the module supports the
+      read command; PA6 and PA7 accept analog input mode on a six-pin board but
+      have no ADC read command in this protocol.
 
    .. method:: card_info()
 
@@ -183,19 +198,61 @@ Main class
 
    .. method:: format(mode=0)
 
-      Format the card. Mode ``0`` keeps the current FAT type; ``1`` forces a
-      rebuild. Destructive, takes tens of seconds, and uses its own timeout
-      budget.
+      Format the card. Mode ``0`` is automatic (FAT16/FAT32 on cards up to
+      32 GiB, exFAT above 32 GiB); ``1`` forces FAT; ``2`` forces exFAT (needs
+      firmware with exFAT support and a card of at least 512 MiB). Any other
+      value is rejected locally with ``INVALID``. Destructive, takes tens of
+      seconds, and uses its own 300 s timeout budget.
+
+   .. method:: set_block_mode(mode) / set_storage_mode(mode)
+
+      Switch between file mode (``0``) and raw block mode (``1``) with
+      ``BLOCK_MODE`` (``0x53``). Requires the capability bits ``BLOCK_MODE``
+      (A23) and ``BLOCK_MODE_PERSIST`` (B4). Any open file is closed first;
+      the module flushes, persists the mode in EEPROM, rebuilds the capability
+      frame and reboots. The call waits for the reboot, refreshes the cached
+      capability frame and returns ``True`` when byte 21
+      (``current_storage_mode``) equals ``mode``. The setting persists across
+      power cycles. While raw mode is active the module file API is disabled
+      (file calls fail with ``WRONG_MODE``) and the host owns the card; only
+      one side owns the filesystem at a time. Never use the module file API and
+      a host-mounted filesystem concurrently. Call ``set_block_mode(0)`` only
+      after unmounting and syncing any host filesystem, or when none was
+      mounted; do not switch while a host filesystem is mounted.
+
+   .. method:: raw_read_sector(lba) / raw_write_sector(lba, data)
+
+      Read or write one 512-byte raw sector in raw block mode. ``raw_read_sector``
+      returns ``bytes`` or ``None``; ``raw_write_sector`` returns ``True`` or
+      ``False``. LBAs are zero-based and must be below the card's sector count.
+      Both require capability byte 21 to report raw mode and the matching raw
+      feature bit; otherwise they refuse with ``WRONG_MODE`` or ``UNSUPPORTED``
+      before any bus traffic.
 
    .. method:: set_pin_mode(pin, mode) / write_pin(pin, value)
    .. method:: pwm_write(pin, duty) / save_pin_mode()
 
-      Expansion-pin control. Mode ``0`` is digital output, ``1`` is PWM output.
-      ``pwm_write`` sends duty ``0..255``; ``write_pin`` passes its value
-      through unchanged, so in PWM mode the two are equivalent. PA0 is
-      digital-only; PB3 behaves as a threshold output. ``save_pin_mode``
-      persists modes and address to EEPROM — call it once when the
-      configuration is final.
+      Expansion-pin control. Modes are ``0`` digital output, ``1`` PWM output,
+      ``2`` digital input, ``3`` input with pull-up and ``4`` analog input.
+      ``set_pin_mode``, ``pwm_write`` and ``adc_pin`` validate the pin and mode
+      against the capability frame before any bus traffic. ``pwm_write`` sends
+      duty ``0..255``; ``write_pin`` passes its value through unchanged, so in
+      PWM mode the two are equivalent. ``save_pin_mode`` persists modes and
+      address to EEPROM — call it once when the configuration is final.
+
+      Pin modes by layout:
+
+      * Three-pin (PA5, PB2, PB3): PA5 accepts all five modes and has an ADC
+        read command; PB2 accepts digital and PWM modes; PB3 accepts digital
+        and PWM modes, with PWM behaving as a threshold output.
+      * Six-pin (PA5, PA6, PA7, PA0, PA1, PA4): PA5 and PA4 accept all five
+        modes and have ADC read commands; PA6 and PA7 accept digital and analog
+        input modes but no PWM; PA0 is digital-only; PA1 accepts digital and
+        PWM modes.
+
+      PB2/PB3 are legacy command names for logical IDs 2 and 3; on a six-pin
+      board those IDs are PA6 and PA7. Pre-extension frames with bytes 23–29
+      zero fall back by ``expansion_pin_count``.
 
    .. method:: bitbang_set_mode(pin) / bitbang_buffer(offset, data, length=None)
    .. method:: bitbang_execute(profile) / bitbang_clear()
@@ -210,6 +267,8 @@ Main class
    .. method:: begin_query(cmd, path, op)
 
       Submit a command without waiting; :meth:`poll_op` follows up.
+      ``begin_format(mode, op)`` accepts the same modes ``0``/``1``/``2`` as
+      :meth:`format`.
 
    .. method:: poll_op(op)
 
@@ -227,8 +286,13 @@ Main class
       ``"w"`` and ``"a"``.
 
    .. method:: set_read_chunk_bytes(n) / read_chunk_bytes()
+   .. method:: set_write_chunk_bytes(n) / write_chunk_bytes()
 
-      Bytes requested per READ drain, clamped to 1..256.
+      Bytes requested per READ drain, clamped to 1..``READ_CHUNK_MAX`` (1024),
+      and payload bytes per WRITE transaction, clamped to 1..``WRITE_CHUNK_MAX``
+      (512). Unless set explicitly, both auto-size from the capability frame:
+      the read chunk to ``min(READ_CHUNK_MAX, 2 * tx_block_bytes)`` and the
+      write chunk to ``min(WRITE_CHUNK_MAX, rx_block_bytes)``.
 
 Blocking behaviour
 ------------------
@@ -246,7 +310,7 @@ until the operation finishes or a host-side timeout expires.
    * - ``open_write()`` / ``open_read()`` / ``close()``
      - 5 s operation wait
    * - ``write()``
-     - up to 400 STATUS polls per 64-byte chunk (``poll_ms`` each)
+     - up to 400 STATUS retries per write chunk (1200 below 50 kHz)
    * - ``read()``
      - 5 s drain
    * - ``sync()``
@@ -272,13 +336,20 @@ Value objects
    ``rev``, ``fw_major``, ``fw_minor``, ``fw_patch``, ``features_a``,
    ``features_b``, ``max_path``, ``rx_block_bytes``, ``tx_block_bytes``,
    ``expansion_pin_count``, ``card_detect_present``, ``max_open_files``,
-   ``current_storage_mode``, ``max_file_name``.
+   ``current_storage_mode``, ``max_file_name``, ``pin_name_scheme`` and
+   ``pin_valid_modes`` (six masks in ``PIN_MODE_READ`` wire order).
+   ``current_storage_mode`` is capability byte 21: 0 = file mode, 1 = raw
+   block mode. ``pin_name_scheme`` is 0 for PA5/PB2/PB3/PA0/PA1/PA4 and 1 for
+   PA5/PA6/PA7/PA0/PA1/PA4. Each mask bit 0..4 enables the matching mode
+   (digital output, PWM, digital input, input pull-up, analog input).
+   Helpers: ``pin_names()``, ``pin_name(pin_id)``, ``pin_mode_mask(pin_id)``
+   and ``pin_supports_mode(pin_id, mode)``.
 
 .. class:: MicroSDExpError
 
    ``OK=0``, ``NO_MODULE=1``, ``NO_FILE=2``, ``OPEN_FAIL=3``, ``CARD_ERR=4``,
    ``QUEUE_FULL=5``, ``INVALID=6``, ``OVERFLOW=7``, ``TIMEOUT=8``,
-   ``NO_CARD=9``, ``UNSUPPORTED=10``.
+   ``NO_CARD=9``, ``UNSUPPORTED=10``, ``WRONG_MODE=11``.
 
 .. class:: CardInfo
 
@@ -304,6 +375,37 @@ Value objects
 
    Module-level helper that mirrors ``openFile()`` on the other ports.
 
+.. class:: I2CmicroSDVfs(microsd_dev)
+
+   VFS-style facade over an ``I2CmicroSD`` instance. It provides
+   ``mount(readonly=False, mkfs=False)``, ``umount()``, ``open(path, mode)``
+   (``r``/``rb``/``w``/``wb``/``a``/``ab``), ``ilistdir()``, ``listdir()``,
+   ``stat()``, ``statvfs()``, ``mkdir()``, ``remove()``, ``rmdir()``,
+   ``rename()``, ``sync()`` and ``ioctl()``. File handles are context managers
+   and implement ``read()``, ``readinto()``, ``write()``, ``flush()`` and
+   ``close()``. The facade keeps the module's single-open-file rule, maps
+   driver errors to ``OSError`` and rejects file operations unless capability
+   byte 21 reports file mode. It can be mounted with ``vfs.mount()`` or called
+   directly. ``mkfs`` and ``rename`` raise ``ENOTSUP``; only file mode is
+   supported.
+
+.. class:: I2CSDBlockDev(microsd_dev, start_block=0, block_count=None)
+
+   Block device over the raw sector interface for use with ``VfsFat``,
+   ``VfsLfs2`` or direct ``readblocks()`` / ``writeblocks()`` calls. The
+   default window is the whole card; ``start_block`` and ``block_count`` expose
+   a bounded partition or scratch window. ``readblocks(block_num, buf, offset=0)``
+   and ``writeblocks(block_num, buf, offset=None)`` return ``None`` on success
+   or a negative error code (``-22`` invalid or wrong mode, ``-5`` card/bus
+   failure). ``ioctl()`` supports init/deinit (``1``/``2``), sync (``3``),
+   block count (``4``), block size (``5``) and erase (``6``); ``sync()`` returns
+   ``None`` on success and ``-1`` on failure. All calls require raw mode and the
+   matching raw feature bit. While raw mode is active the module file API is
+   disabled (``WRONG_MODE``) and the host owns the card; only one side owns the
+   filesystem at a time. Never use the module file API and a host-mounted
+   filesystem concurrently. Unmount and sync a host filesystem before calling
+   ``set_block_mode(0)``.
+
 Module constants
 ----------------
 
@@ -320,7 +422,13 @@ Module constants
      - ``259`` bytes, NUL not counted; a longer path is rejected with
        ``INVALID`` before any I²C traffic rather than truncated.
    * - ``CHUNK``
-     - ``64`` bytes per WRITE payload.
+     - ``64`` bytes, the fallback starting WRITE chunk. After capabilities are
+       read the write chunk becomes ``min(WRITE_CHUNK_MAX, rxBlockBytes)``
+       unless set explicitly.
+   * - ``WRITE_CHUNK_MAX`` / ``READ_CHUNK_MAX`` / ``RAW_SECTOR_SIZE``
+     - ``512`` / ``1024`` / ``512`` bytes.
+   * - ``FLOW_POLL_MS`` / ``READ_POLL_MS``
+     - ``1`` ms defaults for write-flow and read-staging pauses.
    * - ``OP_TIMEOUT_MS`` / ``COMMIT_TIMEOUT_MS`` / ``FORMAT_TIMEOUT_MS``
      - ``15000`` / ``30000`` / ``300000`` ms host budgets.
    * - ``BITBANG_WORKSPACE_SIZE``
@@ -343,6 +451,12 @@ Module constants
      - ``0x39``
    * - ``CMD_CAPABILITIES``
      - ``0x45`` (capability frame)
+   * - ``CMD_RAW_READ_SECTOR`` / ``CMD_RAW_WRITE_SECTOR`` / ``CMD_BLOCK_MODE``
+     - ``0x50`` / ``0x51`` / ``0x53``.
+   * - ``CAP_FEAT_RAW_READ`` / ``CAP_FEAT_RAW_WRITE`` / ``CAP_FEAT_BLOCK_MODE``
+     - Bitmap A bits ``1 << 20`` / ``1 << 21`` / ``1 << 23``.
+   * - ``CAP_FEAT_BLOCK_MODE_PERSIST``
+     - Bitmap B bit ``1 << 4``.
    * - ``ST_IDLE`` … ``ST_OVERFLOW``
      - STATUS.state values 0–7.
    * - ``ST_ERR_NONE`` … ``ST_ERR_OVERFLOW``

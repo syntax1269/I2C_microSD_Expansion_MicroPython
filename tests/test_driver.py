@@ -21,7 +21,13 @@ sys.modules.setdefault("machine", machine)
 import time as _time  # noqa: E402
 
 if not hasattr(_time, "ticks_ms"):
-    _time.ticks_ms = lambda: 0
+    _tick_ms = [0]
+
+    def _ticks_ms():
+        _tick_ms[0] += 1  # advance so timeout loops do not depend on a frozen clock
+        return _tick_ms[0]
+
+    _time.ticks_ms = _ticks_ms
     _time.ticks_diff = lambda a, b: a - b
 if not hasattr(_time, "sleep_ms"):
     _time.sleep_ms = lambda ms: None
@@ -33,10 +39,12 @@ from i2c_microsd import (  # noqa: E402
     CMD_BITBANG_SET_MODE, CMD_CLOCK, CMD_FILE_SIZE, CMD_LIST_DIR,
     CMD_MAKE_DIR, CMD_PA1_CONTROL, CMD_PA5_SET_MODE, CMD_PIN_MODE_READ, CMD_READ,
     CMD_STATUS, CMD_VERSION, Capabilities, CardInfo, DirEntry,
-    I2CmicroSD, MicroSDExpError, MicroSDExpFile, PIN_PA5, PIN_PA0, PIN_PA1,
-    PIN_MODE_PWM_OUTPUT,
+    I2CmicroSD, I2CmicroSDVfs, I2CSDBlockDev,
+    MicroSDExpError, MicroSDExpFile, PIN_PA5, PIN_PA0, PIN_PA1,
+    PIN_MODE_PWM_OUTPUT, PIN_MODE_ANALOG_INPUT, PIN_NAME_SCHEME_PA6_PA7,
+    PIN_NAME_SCHEME_PB2_PB3,
     PATH_MAX, AsyncOp, open_file, _caps_crc16, _le32,
-    CMD_BITBANG_CLEAR, CMD_CLOSE_FLUSH, CMD_FORMAT, CMD_REBOOT,
+    CMD_BITBANG_CLEAR, CMD_CLOSE_FLUSH, CMD_FORMAT, CMD_REBOOT, CMD_CAPABILITIES,
     PIN_PA4, PIN_PB2, PIN_PB3, ST_ERR_CARD, ST_ERR_OPEN, ST_ERROR,
 )
 
@@ -46,7 +54,8 @@ def test_crc16_check_value():
     assert _caps_crc16(b"123456789") == 0x29B1
 
 
-def build_frame(features_a=0x00000900, features_b=0x000000C0, rx=128, tx=128):
+def build_frame(features_a=0x00000900, features_b=0x000000C0, rx=128, tx=128,
+                pin_count=3, pin_name_scheme=0, pin_masks=None):
     b = bytearray(32)
     b[0] = 2
     b[1:4] = bytes([18, 10, 0])
@@ -55,11 +64,15 @@ def build_frame(features_a=0x00000900, features_b=0x000000C0, rx=128, tx=128):
     b[12:14] = (259).to_bytes(2, "little")
     b[14:16] = rx.to_bytes(2, "little")
     b[16:18] = tx.to_bytes(2, "little")
-    b[18] = 3
+    b[18] = pin_count
     b[19] = 0
     b[20] = 1
     b[21] = 0
     b[22] = 255
+    b[23] = pin_name_scheme
+    if pin_masks is not None:
+        for i, mask in enumerate(pin_masks):
+            b[24 + i] = mask
     crc = _caps_crc16(b[:30])
     b[30:32] = crc.to_bytes(2, "little")
     return bytes(b)
@@ -78,6 +91,33 @@ def test_capabilities_parsing():
     assert caps.card_detect_present == 0
     assert caps.max_open_files == 1
     assert caps.current_storage_mode == 0
+    assert caps.pin_name_scheme == PIN_NAME_SCHEME_PB2_PB3
+    assert caps.pin_valid_modes == (0x1F, 0x0F, 0x0F, 0x00, 0x00, 0x00)
+
+
+def test_capabilities_pin_metadata_and_fallback():
+    six = build_frame(pin_count=6, pin_name_scheme=1,
+                      pin_masks=(0x1F, 0x1D, 0x1D, 0x0D, 0x0F, 0x1F))
+    caps = Capabilities(six)
+    assert caps.pin_name_scheme == PIN_NAME_SCHEME_PA6_PA7
+    assert caps.pin_valid_modes == (0x1F, 0x1D, 0x1D, 0x0D, 0x0F, 0x1F)
+    assert caps.pin_names() == ("PA5", "PA6", "PA7", "PA0", "PA1", "PA4")
+    assert caps.pin_name(PIN_PB2) == "PA6"
+    assert caps.pin_name(PIN_PB3) == "PA7"
+    assert caps.pin_name(99) is None
+    assert caps.pin_supports_mode(PIN_PB2, PIN_MODE_PWM_OUTPUT) is False
+    assert caps.pin_supports_mode(PIN_PB2, PIN_MODE_ANALOG_INPUT) is True
+    assert caps.pin_supports_mode(PIN_PA0, PIN_MODE_PWM_OUTPUT) is False
+    assert caps.pin_supports_mode(PIN_PA0, PIN_MODE_ANALOG_INPUT) is False
+    assert caps.pin_supports_mode(PIN_PA1, PIN_MODE_ANALOG_INPUT) is False
+
+    # Pre-extension frames leave bytes 23..29 zero: fallback by pin count.
+    caps = Capabilities(build_frame(pin_count=6))
+    assert caps.pin_name_scheme == PIN_NAME_SCHEME_PA6_PA7
+    assert caps.pin_valid_modes == (0x1F, 0x1D, 0x1D, 0x0D, 0x0F, 0x1F)
+    caps = Capabilities(build_frame(pin_count=3))
+    assert caps.pin_name_scheme == PIN_NAME_SCHEME_PB2_PB3
+    assert caps.pin_valid_modes == (0x1F, 0x0F, 0x0F, 0x00, 0x00, 0x00)
 
 
 def test_error_codes():
@@ -433,8 +473,12 @@ def test_async_open_write_poll():
 
 
 def test_open_file_helper():
+    # OPEN runs a CLOSE_FLUSH barrier first: baseline, barrier wait, OPEN
+    # baseline, OPEN wait, then the post-open STATUS reads.
     bus = _FakeBus(status_seq=[_status_frame(op_done=1),
-                               _status_frame(op_done=2)])
+                               _status_frame(op_done=2),
+                               _status_frame(op_done=2),
+                               _status_frame(op_done=3)])
     sd = I2CmicroSD(bus)
     f = sd.open("/X.TXT", "r")
     assert f is not None and f.is_open and f.microSDexp is sd
@@ -722,11 +766,11 @@ def test_async_open_read_prime_nack_is_not_success():
 
 
 def test_format_mode_is_validated():
-    """Only 0 and 1 reach the wire; a negative mode used to arrive as 0xFF."""
+    """Only 0, 1 and 2 reach the wire; a negative mode used to arrive as 0xFF."""
     bus = _FakeBus()
     sd = I2CmicroSD(bus)
     bus.writes.clear()
-    for bad in (-1, 2, 255, 1.0, "0", True, None):
+    for bad in (-1, 3, 255, 1.0, "0", True, None):
         assert sd.format(bad) is False, bad
         assert sd.last_error == MicroSDExpError.INVALID, bad
         op = AsyncOp()
@@ -739,6 +783,41 @@ def test_format_mode_is_validated():
     assert sd.begin_format(0, op)
     assert sd.poll_op(op) == ASYNC_OK
     assert sd.format(0) is True
+    op = AsyncOp()
+    assert sd.begin_format(2, op)
+    assert sd.poll_op(op) == ASYNC_OK
+    assert sd.format(2) is True
+    assert bytes([CMD_FORMAT, 2]) in sd.i2c.writes
+
+
+def test_six_pin_capabilities_drive_names_and_mode_checks():
+    frame = build_frame(pin_count=6, pin_name_scheme=1,
+                        pin_masks=(0x1F, 0x1D, 0x1D, 0x0D, 0x0F, 0x1F))
+    bus = _FakeBus({CMD_CAPABILITIES: frame,
+                    CMD_PIN_MODE_READ: bytes([0, 4, 4, 0, 1, 0])})
+    sd = I2CmicroSD(bus)
+    assert sd.pin_names() == ("PA5", "PA6", "PA7", "PA0", "PA1", "PA4")
+    assert sd.pin_name(PIN_PB2) == "PA6"
+    assert sd.pin_name(PIN_PB3) == "PA7"
+    assert sd.pin_mode_mask(PIN_PB2) == 0x1D
+    assert sd.pin_supports_mode(PIN_PB2, PIN_MODE_ANALOG_INPUT) is True
+    assert sd.pin_supports_mode(PIN_PB2, PIN_MODE_PWM_OUTPUT) is False
+    assert sd.pin_modes() == {"PA5": 0, "PA6": 4, "PA7": 4,
+                              "PA0": 0, "PA1": 1, "PA4": 0}
+
+    bus.writes.clear()
+    assert sd.set_pin_mode(PIN_PB2, PIN_MODE_PWM_OUTPUT) is False
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert sd.pwm_write(PIN_PB2, 128) is False
+    assert sd.pwm_write(PIN_PA0, 128) is False
+    assert sd.set_pin_mode(PIN_PA0, PIN_MODE_ANALOG_INPUT) is False
+    assert sd.set_pin_mode(PIN_PA1, PIN_MODE_ANALOG_INPUT) is False
+    assert sd.adc_pin(PIN_PA0) == 0xFFFF
+    assert bus.writes == [], "a mode the pin does not advertise reached the bus"
+
+    assert sd.set_pin_mode(PIN_PB2, PIN_MODE_ANALOG_INPUT) is True
+    assert bus.writes[-1] == bytes([i2c_microsd.CMD_PB2_SET_MODE,
+                                    PIN_MODE_ANALOG_INPUT])
 
 
 def test_pin_mode_and_bitbang_pin_are_validated():
@@ -846,6 +925,129 @@ def test_legacy_op_result_failure_is_not_success():
     sd.read_status = lambda: None
     assert sd._legacy_op(CMD_FILE_SIZE, "/L.TXT", want_result=True) == (103, 0)
     assert sd.last_error == MicroSDExpError.NO_MODULE
+
+
+def test_raw_mode_guard():
+    """Cached raw-mode capability frame rejects file-tier calls with WRONG_MODE."""
+    assert i2c_microsd.CMD_RAW_READ_SECTOR == 0x50
+    assert i2c_microsd.CMD_RAW_WRITE_SECTOR == 0x51
+    assert i2c_microsd.CMD_BLOCK_MODE == 0x53
+    assert i2c_microsd.RAW_SECTOR_SIZE == 512
+    assert i2c_microsd.CAP_FEAT_RAW_READ == (1 << 20)
+    assert i2c_microsd.CAP_FEAT_RAW_WRITE == (1 << 21)
+    assert i2c_microsd.CAP_FEAT_BLOCK_MODE == (1 << 23)
+    assert i2c_microsd.CAP_FEAT_BLOCK_MODE_PERSIST == (1 << 4)
+
+    bus = _FakeBus(status_seq=[_status_frame()])
+    sd = I2CmicroSD(bus)
+    assert sd.begin()
+
+    class _Caps:
+        current_storage_mode = 1
+        max_file_name = 255
+
+    sd._caps = _Caps()
+    sd._caps_ok = True
+    bus.writes.clear()
+    wrong = MicroSDExpError.WRONG_MODE
+
+    assert sd.open_write("/X.BIN") is False and sd.last_error == wrong
+    assert sd.open_read("/X.BIN") is False and sd.last_error == wrong
+    assert sd.open("/X.BIN", "r") is None and sd.last_error == wrong
+    assert sd.open_append("/X.BIN") is False and sd.last_error == wrong
+    assert sd.write_file("/X.BIN", b"data") is False and sd.last_error == wrong
+    assert sd.append_file("/X.BIN", b"data") is False and sd.last_error == wrong
+    assert sd.mkdir("/DIR") is False and sd.last_error == wrong
+    assert sd.rmdir("/DIR") is False and sd.last_error == wrong
+    assert sd.remove("/X.BIN") is False and sd.last_error == wrong
+    assert sd.exists_checked("/X.BIN") == (False, False) and sd.last_error == wrong
+    assert sd.file_size_checked("/X.BIN") == (False, 0) and sd.last_error == wrong
+    assert sd.is_directory_checked("/X.BIN") == (False, False) and sd.last_error == wrong
+    assert sd.list_dir("/") == [] and sd.last_error == wrong
+    assert sd.format(0) is False and sd.last_error == wrong
+    op = AsyncOp()
+    assert sd.begin_open_write("/X.BIN", op) is False and sd.last_error == wrong
+    assert sd.begin_open_read("/X.BIN", op) is False and sd.last_error == wrong
+    assert sd.begin_format(0, op) is False and sd.last_error == wrong
+    assert sd.begin_query(CMD_FILE_SIZE, "/X.BIN", op) is False and sd.last_error == wrong
+    assert bus.writes == []  # the raw-mode guard stops all bus traffic
+
+    # A new capability cache is not stuck in raw mode.
+    sd._caps_ok = False
+    sd._caps = None
+    assert sd.open_append("/X.TXT") is True and sd.last_error == MicroSDExpError.OK
+    assert sd.close() is True
+
+
+def test_blockdev_raw_mode():
+    """I2CSDBlockDev: mode gate, geometry, bounds and sector round trip."""
+    class _FakeSD:
+        def __init__(self, mode):
+            self.mode = mode
+            self.last_error = MicroSDExpError.OK
+            self.sectors = {}
+
+        def _raw_ready(self, bit):
+            if self.mode != 1:
+                self.last_error = MicroSDExpError.WRONG_MODE
+                return False
+            return True
+
+        def raw_read_sector(self, lba):
+            data = self.sectors.get(lba)
+            if data is None:
+                self.last_error = MicroSDExpError.INVALID
+                return None
+            return data
+
+        def raw_write_sector(self, lba, data):
+            self.sectors[lba] = bytes(data)
+            return True
+
+        def read_status(self):
+            class _St:
+                state = i2c_microsd.ST_COMPLETE
+            return _St()
+
+    f0 = _FakeSD(0)
+    bd0 = I2CSDBlockDev(f0, start_block=10, block_count=2)
+    assert bd0.ioctl(4) == 0 and f0.last_error == MicroSDExpError.WRONG_MODE
+    assert bd0.readblocks(0, bytearray(512)) == -22
+    assert bd0.writeblocks(0, bytes(512)) == -22
+
+    f1 = _FakeSD(1)
+    bd = I2CSDBlockDev(f1, start_block=10, block_count=2)
+    assert bd.ioctl(4) == 2 and bd.ioctl(5) == 512 and bd.ioctl(6) == 0
+    payload = bytes((i * 3) & 0xFF for i in range(1024))
+    assert bd.writeblocks(0, payload) is None
+    assert 10 in f1.sectors and 11 in f1.sectors
+    out = bytearray(1024)
+    assert bd.readblocks(0, out) is None and bytes(out) == payload
+    assert bd.writeblocks(2, bytes(512)) == -22
+    assert bd.writeblocks(0, b"x" * 513) == -22
+    assert bd.ioctl(3) == 0
+
+
+def test_vfs_raw_mode_guard():
+    """The VFS facade refuses mount/open while the module is in raw mode."""
+    bus = _FakeBus(status_seq=[_status_frame()])
+    sd = I2CmicroSD(bus)
+    assert sd.begin()
+
+    class _Caps:
+        current_storage_mode = 1
+        max_file_name = 255
+
+    sd._caps = _Caps()
+    sd._caps_ok = True
+    vfs = I2CmicroSDVfs(sd)
+    for action in (vfs.mount, lambda: vfs.open("/X.TXT", "r")):
+        try:
+            action()
+        except OSError as exc:
+            assert exc.args[0] == 22
+        else:
+            raise AssertionError("raw mode did not raise EINVAL")
 
 
 if __name__ == "__main__":

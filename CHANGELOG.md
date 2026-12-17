@@ -2,6 +2,67 @@
 
 All notable changes to the MicroPython port are documented here.
 
+## [1.0.11] - 2026-12-16
+
+### Added
+
+- **Filesystem-style facade (`I2CmicroSDVfs`).** A VFS-style wrapper over an
+  `I2CmicroSD` instance provides `mount()`, `umount()`, `open()`, `ilistdir()`,
+  `listdir()`, `stat()`, `statvfs()`, `mkdir()`, `remove()`, `rmdir()`, `sync()`
+  and `ioctl()`, plus context-manager file handles. It enforces the
+  single-open-file rule and maps driver failures to `OSError`. It can be
+  mounted with `vfs.mount()` or called directly. Only file mode is supported.
+- **Raw block mode and block device.** `set_block_mode(mode)` (alias
+  `set_storage_mode(mode)`) switches between file mode `0` and raw block mode
+  `1` with `BLOCK_MODE (0x53)`, waits for the module reboot and refreshes the
+  capability cache. `raw_read_sector(lba)` and `raw_write_sector(lba, data)`
+  access 512-byte sectors. `I2CSDBlockDev` adds `readblocks()`,
+  `writeblocks()`, `ioctl()` and `sync()` for `VfsFat`/`VfsLfs2` or direct
+  sector I/O, including optional `start_block` and `block_count` windows.
+  Feature bits A20/A21/A23 and B4 gate the raw calls. While raw mode is active
+  the module file API is disabled (`WRONG_MODE`) and the host owns the card;
+  only one side owns the filesystem at a time. Raw mode persists in EEPROM;
+  switch back to file mode only after unmounting and syncing any host
+  filesystem, or when none was mounted.
+- **Storage mode reporting.** `Capabilities.current_storage_mode` (byte 21)
+  reports `0` for file mode and `1` for raw block mode. File calls are refused
+  with `WRONG_MODE` (11) while the cached mode is raw, and raw calls are refused
+  while it is file mode.
+- **Tuned transfer defaults.** Write chunks auto-size from the capability frame
+  up to 512 bytes, read chunks up to 1024 bytes, and flow/read polling defaults
+  to 1 ms unless overridden.
+
+### Fixed
+
+- **`_wait_op()` reports the firmware error code on `ST_ERROR`.** An OPEN
+  failure now maps to `OPEN_FAIL` instead of `TIMEOUT`.
+
+## [1.0.10] - 2026-12-15
+
+### Added
+
+- **`FORMAT` mode 2 forces exFAT.** `format()` and `begin_format()` accept
+  modes `0` (auto), `1` (force FAT) and `2` (force exFAT) and reject every
+  other value with `INVALID` before any bus traffic. Mode `0` selects
+  FAT16/FAT32 on cards up to 32 GiB and exFAT above 32 GiB.
+- **Capability-frame pin metadata.** `Capabilities` parses bytes 23–29:
+  `pin_name_scheme` (0 = PA5/PB2/PB3/PA0/PA1/PA4, 1 = PA5/PA6/PA7/PA0/PA1/PA4)
+  and `pin_valid_modes` (six mode bitmasks in `PIN_MODE_READ` order). It adds
+  `pin_names()`, `pin_name(pin_id)`, `pin_mode_mask(pin_id)` and
+  `pin_supports_mode(pin_id, mode)`; `I2CmicroSD` exposes the same helpers.
+  Pre-extension frames with all masks zero fall back by `expansion_pin_count`,
+  and a missing capability frame keeps a usable baseline.
+
+### Changed
+
+- **Pin names follow the board layout.** `pin_modes()` and `diagnostics()` use
+  the resolved scheme names: PA5/PA6/PA7/PA0/PA1/PA4 on a six-pin board instead
+  of the legacy PB2/PB3 labels.
+- **Pin mode checks use the advertised masks.** `set_pin_mode()`, `pwm_write()`
+  and `adc_pin()` reject an absent pin or a mode the pin does not advertise
+  locally with `INVALID`. On the six-pin layout PA6/PA7 reject PWM, PA0 is
+  digital-only and PA1 has no analog-input mode.
+
 ## [1.0.9] - 2026-12-13
 
 ### Fixed
