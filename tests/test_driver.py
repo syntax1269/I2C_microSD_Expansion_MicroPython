@@ -43,8 +43,10 @@ from i2c_microsd import (  # noqa: E402
     MicroSDExpError, MicroSDExpFile, PIN_PA5, PIN_PA0, PIN_PA1,
     PIN_MODE_PWM_OUTPUT, PIN_MODE_ANALOG_INPUT, PIN_NAME_SCHEME_PA6_PA7,
     PIN_NAME_SCHEME_PB2_PB3,
-    PATH_MAX, AsyncOp, open_file, _caps_crc16, _le32,
+    PATH_MAX, AsyncOp, open_file, _caps_crc16, _le32, _le64,
     CMD_BITBANG_CLEAR, CMD_CLOSE_FLUSH, CMD_FORMAT, CMD_REBOOT, CMD_CAPABILITIES,
+    CMD_SEEK, CMD_TELL, CMD_OPEN_RDWR, CMD_FILE_SIZE64, CMD_OPEN_WRITE,
+    SEEK_ORIGIN_START, CAP_FEAT_SEEK, CAP_FEAT_TELL,
     PIN_PA4, PIN_PB2, PIN_PB3, ST_ERR_CARD, ST_ERR_OPEN, ST_ERROR,
 )
 
@@ -55,7 +57,7 @@ def test_crc16_check_value():
 
 
 def build_frame(features_a=0x00000900, features_b=0x000000C0, rx=128, tx=128,
-                pin_count=3, pin_name_scheme=0, pin_masks=None):
+                pin_count=3, pin_name_scheme=0, pin_masks=None, storage_mode=0):
     b = bytearray(32)
     b[0] = 2
     b[1:4] = bytes([18, 10, 0])
@@ -67,7 +69,7 @@ def build_frame(features_a=0x00000900, features_b=0x000000C0, rx=128, tx=128,
     b[18] = pin_count
     b[19] = 0
     b[20] = 1
-    b[21] = 0
+    b[21] = storage_mode
     b[22] = 255
     b[23] = pin_name_scheme
     if pin_masks is not None:
@@ -93,6 +95,17 @@ def test_capabilities_parsing():
     assert caps.current_storage_mode == 0
     assert caps.pin_name_scheme == PIN_NAME_SCHEME_PB2_PB3
     assert caps.pin_valid_modes == (0x1F, 0x0F, 0x0F, 0x00, 0x00, 0x00)
+
+
+def test_supports_b_uses_wire_bits():
+    class _Caps(object):
+        features_b = (1 << 8) | (1 << 24)
+
+    sd = I2CmicroSD(_SeekBus())
+    sd._caps = _Caps()
+    sd._caps_ok = True
+    assert sd.supports_b(1 << 8) is True
+    assert sd.supports_b(1 << 24) is False
 
 
 def test_capabilities_pin_metadata_and_fallback():
@@ -979,6 +992,30 @@ def test_raw_mode_guard():
     assert sd.close() is True
 
 
+def test_set_block_mode_noop_keeps_open_file():
+    """set_block_mode(0) in file mode is a no-op and keeps the open file."""
+    bus = _SeekBus(files={"/KEEP.TXT": b"abc"})
+    sd = I2CmicroSD(bus)
+
+    class _Caps:
+        features_a = i2c_microsd.CAP_FEAT_BLOCK_MODE
+        features_b = i2c_microsd.CAP_FEAT_BLOCK_MODE_PERSIST
+        current_storage_mode = 0
+        max_file_name = 255
+
+    sd._caps = _Caps()
+    sd._caps_ok = True
+    assert sd.open_write("/KEEP.TXT")
+    assert sd.file_open
+    bus.writes.clear()
+    assert sd.set_block_mode(0) is True
+    assert sd.last_error == MicroSDExpError.OK
+    assert sd.file_open
+    assert bus.writes == []
+    assert sd.write(b"x") == 1
+    assert sd.close() is True
+
+
 def test_blockdev_raw_mode():
     """I2CSDBlockDev: mode gate, geometry, bounds and sector round trip."""
     class _FakeSD:
@@ -1028,6 +1065,137 @@ def test_blockdev_raw_mode():
     assert bd.ioctl(3) == 0
 
 
+def test_vfs_facade():
+    """VFS facade: open r/w/a, single-file guard, stat/statvfs, dirs."""
+    bus = _VfsBus()
+    sd = I2CmicroSD(bus)
+    vfs = I2CmicroSDVfs(sd)
+    vfs.mount()
+
+    with vfs.open("/DATA.TXT", "w") as f:
+        assert f.write(b"hello") == 5
+        assert f.write(" world") == 6
+        f.flush()
+        assert not f.readable() and f.writable()
+    assert vfs.stat("/DATA.TXT")[0] == 0x8000
+    assert vfs.stat("/DATA.TXT")[6] == 11
+    with vfs.open("DATA.TXT", "a") as f:
+        assert f.write(b"!") == 1
+    with vfs.open("/DATA.TXT", "rb") as f:
+        buf = bytearray(5)
+        assert f.readinto(buf) == 5 and bytes(buf) == b"hello"
+        assert f.read() == b" world!"
+    assert "DATA.TXT" in vfs.listdir("/")
+    entries = list(vfs.ilistdir("/"))
+    assert any(e[0] == "DATA.TXT" and e[1] == 0x8000 and e[3] == 12
+               for e in entries), entries
+
+    # One open file at a time, matching the firmware session limit.
+    holder = vfs.open("/DATA.TXT", "r")
+    try:
+        vfs.open("/DATA.TXT", "r")
+    except OSError as exc:
+        assert exc.args[0] == 24
+    else:
+        raise AssertionError("second open did not raise EMFILE")
+    holder.close()
+
+    # Directories and missing paths.
+    vfs.mkdir("/DIR")
+    assert vfs.stat("/DIR")[0] == 0x4000
+    vfs.rmdir("/DIR")
+    with vfs.open("/TMP.TXT", "w") as f:
+        f.write(b"x")
+    vfs.remove("/TMP.TXT")
+    try:
+        vfs.stat("/TMP.TXT")
+    except OSError as exc:
+        assert exc.args[0] == 2
+    else:
+        raise AssertionError("removed file still exists")
+    try:
+        vfs.open("/MISSING.TXT", "r")
+    except OSError as exc:
+        assert exc.args[0] == 2
+    else:
+        raise AssertionError("missing file did not raise ENOENT")
+
+    # statvfs: free blocks from CARD_INFO and f_namemax from byte 22.
+    st = vfs.statvfs("/")
+    assert len(st) == 10 and st[0] == 512 and st[2] > 0 and st[3] > 0 and st[9] == 255, st
+
+    # rename is deliberately unsupported until firmware rename exists.
+    try:
+        vfs.rename("/DATA.TXT", "/NEW.TXT")
+    except OSError as exc:
+        assert exc.args[0] == 95
+    else:
+        raise AssertionError("rename did not raise ENOTSUP")
+
+    # Read-only mount refuses a write open before any bus traffic.
+    vfs.mount(readonly=True)
+    try:
+        vfs.open("/DATA.TXT", "w")
+    except OSError as exc:
+        assert exc.args[0] == 30
+    else:
+        raise AssertionError("read-only open did not raise EROFS")
+    vfs.mount()
+
+    # Raw mode guard when a capability frame is cached.
+    class _Caps:
+        current_storage_mode = 1
+        max_file_name = 255
+    sd._caps = _Caps()
+    try:
+        vfs.open("/DATA.TXT", "r")
+    except OSError as exc:
+        assert exc.args[0] == 22
+    else:
+        raise AssertionError("raw mode did not raise EINVAL")
+    vfs.umount()
+
+
+def test_vfs_read_open_does_not_query_while_open():
+    """Read-open succeeds even if the module refuses queries mid-session."""
+    bus = _VfsBus(files={"/DATA.TXT": b"hello"},
+                  refuse_queries_while_open=True)
+    sd = I2CmicroSD(bus)
+    vfs = I2CmicroSDVfs(sd)
+    vfs.mount()
+    with vfs.open("/DATA.TXT", "r") as f:
+        assert f.read() == b"hello"
+    assert not sd.file_open and not vfs._file_in_use
+    with vfs.open("/DATA.TXT", "rb") as f:
+        buf = bytearray(5)
+        assert f.readinto(buf) == 5 and bytes(buf) == b"hello"
+    assert not sd.file_open and not vfs._file_in_use
+    vfs.umount()
+
+
+def test_vfs_read_open_query_failure_leaves_no_session():
+    """A failed pre-open query raises EIO and does not lock the facade."""
+    for fail_cmd in (i2c_microsd.CMD_FILE_EXISTS, CMD_FILE_SIZE):
+        bus = _VfsBus(files={"/DATA.TXT": b"hello"})
+        bus.nack_cmds = [fail_cmd]
+        sd = I2CmicroSD(bus)
+        vfs = I2CmicroSDVfs(sd)
+        vfs.mount()
+        try:
+            vfs.open("/DATA.TXT", "r")
+        except OSError as exc:
+            assert exc.args[0] == 5, exc.args
+        else:
+            raise AssertionError("failed query did not raise EIO")
+        assert not sd.file_open and not vfs._file_in_use
+        assert bus.files["/DATA.TXT"] == b"hello"
+        assert not any(w[0] == i2c_microsd.CMD_OPEN_READ for w in bus.writes), bus.writes
+        with vfs.open("/DATA.TXT", "r") as f:
+            assert f.read() == b"hello"
+        assert not sd.file_open and not vfs._file_in_use
+        vfs.umount()
+
+
 def test_vfs_raw_mode_guard():
     """The VFS facade refuses mount/open while the module is in raw mode."""
     bus = _FakeBus(status_seq=[_status_frame()])
@@ -1048,6 +1216,537 @@ def test_vfs_raw_mode_guard():
             assert exc.args[0] == 22
         else:
             raise AssertionError("raw mode did not raise EINVAL")
+
+
+class _SeekBus:
+    """Stateful fake module for SEEK/TELL/OPEN_RDWR/FILE_SIZE64.
+
+    Models one open file, the module cursor (including read prefetch), the
+    preserved cursor across CLOSE, same-path resume on OPEN_RDWR and the
+    path-and-STOP FILE_SIZE64 query.
+    """
+
+    def __init__(self, files=None, caps_a=0x09B0090C, storage_mode=0,
+                 read_cap=4):
+        self.files = {k: bytearray(v) for k, v in (files or {}).items()}
+        self.writes = []
+        self.nack_cmds = []
+        self.caps_a = caps_a
+        self.storage_mode = storage_mode
+        self.read_cap = read_cap
+        self.op_done = 0
+        self.error = 0
+        self.result = 0
+        self.open_path = None
+        self.mode = None
+        self.file_open = False
+        self.cursor = 0
+        self.cursor_path = None
+        self.read_active = False
+        self.staged = bytearray()
+        self.tells = 0
+        self.size64_snapshot = b"\x00" * 8
+        self.size_override = {}
+
+    def _finish(self, error=0):
+        self.op_done = (self.op_done + 1) & 0xFF
+        self.error = error
+
+    def _close_current(self):
+        self.file_open = False
+        self.open_path = None
+        self.mode = None
+        self.read_active = False
+        self.staged = bytearray()
+
+    def _prefetch(self):
+        left = len(self.files[self.open_path]) - self.cursor
+        n = min(self.read_cap, left)
+        if n > 0:
+            self.staged = bytearray(
+                self.files[self.open_path][self.cursor:self.cursor + n])
+            self.cursor += n
+        else:
+            self.staged = bytearray()
+
+    def readfrom_mem(self, addr, cmd, n, addrsize=8):
+        if cmd == CMD_STATUS:
+            state = (i2c_microsd.ST_TX_READY if self.staged
+                     and not self.error else i2c_microsd.ST_COMPLETE)
+            if self.error:
+                state = ST_ERROR
+            return _status_frame(op_done=self.op_done, state=state,
+                                 error=self.error, rx_free=512,
+                                 tx_avail=len(self.staged),
+                                 result=self.result)[:n]
+        if cmd == CMD_TELL:
+            self.tells += 1
+            return self.cursor.to_bytes(8, "little")[:n]
+        if cmd == CMD_FILE_SIZE64:
+            return self.size64_snapshot[:n]
+        if cmd == CMD_CAPABILITIES:
+            return build_frame(features_a=self.caps_a,
+                               storage_mode=self.storage_mode)[:n]
+        if cmd == CMD_READ:
+            if not self.read_active:
+                return b""
+            out = bytes(self.staged[:n])
+            del self.staged[:len(out)]
+            if not self.staged:
+                if (self.file_open and self.cursor
+                        < len(self.files[self.open_path])):
+                    self._prefetch()
+                else:
+                    self.read_active = False
+            return out
+        return bytes(n)
+
+    def writeto(self, addr, data, stop=True):
+        if data and data[0] in self.nack_cmds:
+            self.nack_cmds.remove(data[0])
+            raise OSError(5, "NACK injected")
+        self.writes.append(bytes(data))
+        if not data:
+            return 0
+        cmd = data[0]
+        rest = bytes(data[1:])
+        if cmd == CMD_CLOSE_FLUSH:
+            if self.file_open:
+                self._close_current()  # cursor and cursor_path preserved
+            self._finish(0)
+        elif cmd in (CMD_OPEN_WRITE, 0x25, CMD_OPEN_RDWR):
+            self._close_current()
+            path = rest.split(b"\x00")[0].decode()
+            if cmd == CMD_OPEN_WRITE:
+                self.files[path] = bytearray()
+                self.mode = "w"
+                self.cursor = 0
+                self.cursor_path = path
+            elif cmd == 0x25:
+                if path not in self.files:
+                    self._finish(ST_ERR_OPEN)
+                    return len(data)
+                self.mode = "r"
+                self.cursor = 0
+                self.cursor_path = path
+            else:
+                if path not in self.files:
+                    self.files[path] = bytearray()
+                self.mode = "rdwr"
+                if path == self.cursor_path:
+                    self.cursor = min(self.cursor, len(self.files[path]))
+                else:
+                    self.cursor = 0
+                self.cursor_path = path
+            self.open_path = path
+            self.file_open = True
+            self._finish(0)
+        elif cmd == CMD_READ:
+            if not self.file_open or self.mode not in ("r", "rdwr"):
+                self._finish(i2c_microsd.ST_ERR_NO_FILE)
+            else:
+                self.read_active = True
+                self._prefetch()
+                self._finish(0)
+        elif cmd == i2c_microsd.CMD_WRITE:
+            if not self.file_open or self.mode not in ("w", "rdwr"):
+                self._finish(i2c_microsd.ST_ERR_NO_FILE)
+            else:
+                f = self.files[self.open_path]
+                if self.cursor > len(f):
+                    self._finish(i2c_microsd.ST_ERR_INVALID)
+                else:
+                    end = self.cursor + len(rest)
+                    if end > len(f):
+                        f.extend(b"\x00" * (end - len(f)))
+                    f[self.cursor:end] = rest
+                    self.cursor = end
+                    self.result += len(rest)
+                    self._finish(0)
+        elif cmd == CMD_SEEK:
+            if len(rest) != 9:
+                self._finish(i2c_microsd.ST_ERR_INVALID)
+            elif rest[8] != 0:
+                self._finish(i2c_microsd.ST_ERR_INVALID)
+            elif not self.file_open:
+                self._finish(i2c_microsd.ST_ERR_NO_FILE)
+            elif self.read_active or self.staged:
+                self._finish(i2c_microsd.ST_ERR_INVALID)
+            else:
+                offset = int.from_bytes(rest[:8], "little")
+                size = len(self.files[self.open_path])
+                if self.mode != "r" and offset > size:
+                    self._finish(i2c_microsd.ST_ERR_INVALID)
+                else:
+                    self.cursor = offset
+                    self.read_active = False
+                    self.staged = bytearray()
+                    self.cursor_path = self.open_path
+                    self._finish(0)
+        elif cmd == CMD_FILE_SIZE64:
+            path = rest.split(b"\x00")[0].decode()
+            size = self.size_override.get(path,
+                                          len(self.files.get(path, b"")))
+            self.size64_snapshot = size.to_bytes(8, "little")
+            self._finish(0)
+        return len(data)
+
+
+class _VfsBus(_SeekBus):
+    """Stateful fake module for the VFS facade tests.
+
+    Adds the legacy one-shot queries, directory commands, LIST_DIR stream and
+    CARD_INFO to ``_SeekBus``. ``refuse_queries_while_open`` models a module
+    that rejects the legacy one-shot queries while a file session is open.
+    """
+
+    def __init__(self, files=None, refuse_queries_while_open=False, **kwargs):
+        super().__init__(files=files, **kwargs)
+        self.dirs = set()
+        self.filename = ""
+        self.list_active = False
+        self.list_payload = b""
+        self.list_pos = 0
+        self.refuse_queries_while_open = refuse_queries_while_open
+
+    @staticmethod
+    def _parent(path):
+        i = path.rfind("/")
+        return path[:i] if i > 0 else "/"
+
+    def _build_list(self, path):
+        base = path if path else "/"
+        out = bytearray()
+        for name, data in self.files.items():
+            if self._parent(name) == base:
+                out += b"F" + name.rsplit("/", 1)[1].encode() + b"\x00"
+                out += len(data).to_bytes(4, "little")
+        for d in self.dirs:
+            if self._parent(d) == base:
+                out += b"D" + d.rsplit("/", 1)[1].encode() + b"\x00"
+                out += (0).to_bytes(4, "little")
+        out += b"\xff"
+        return bytes(out)
+
+    def readfrom_mem(self, addr, cmd, n, addrsize=8):
+        if self.list_active:
+            if cmd == CMD_STATUS:
+                left = len(self.list_payload) - self.list_pos
+                state = (i2c_microsd.ST_TX_READY if left > 0
+                         else i2c_microsd.ST_COMPLETE)
+                return _status_frame(op_done=self.op_done, state=state,
+                                     error=self.error, rx_free=512,
+                                     tx_avail=left, result=self.result)[:n]
+            if cmd == CMD_READ:
+                out = self.list_payload[self.list_pos:self.list_pos + n]
+                self.list_pos += len(out)
+                if self.list_pos >= len(self.list_payload):
+                    self.list_active = False
+                return out
+        if cmd == i2c_microsd.CMD_CARD_INFO:
+            return _card_info_bytes()[:n]
+        return super().readfrom_mem(addr, cmd, n, addrsize=addrsize)
+
+    def writeto(self, addr, data, stop=True):
+        if not data:
+            return super().writeto(addr, data, stop)
+        cmd = data[0]
+        if cmd in self.nack_cmds:
+            self.nack_cmds.remove(cmd)
+            raise OSError(5, "NACK injected")
+        if cmd == i2c_microsd.CMD_FILENAME:
+            self.writes.append(bytes(data))
+            self.filename = bytes(data[1:]).split(b"\x00")[0].decode()
+            return len(data)
+        if cmd in (CMD_FILE_SIZE, i2c_microsd.CMD_FILE_EXISTS,
+                   i2c_microsd.CMD_IS_DIRECTORY):
+            self.writes.append(bytes(data))
+            if self.refuse_queries_while_open and self.file_open:
+                self._finish(i2c_microsd.ST_ERR_INVALID)
+                return len(data)
+            path = self.filename
+            if cmd == CMD_FILE_SIZE:
+                self.result = len(self.files.get(path, b""))
+            elif cmd == i2c_microsd.CMD_FILE_EXISTS:
+                self.result = 1 if (path in self.files or path in self.dirs
+                                    or path == "/") else 0
+            else:
+                self.result = 1 if (path in self.dirs or path == "/") else 0
+            self._finish(0)
+            return len(data)
+        if cmd == CMD_LIST_DIR:
+            self.writes.append(bytes(data))
+            self.list_payload = self._build_list(self.filename)
+            self.list_pos = 0
+            self.list_active = True
+            self._finish(0)
+            return len(data)
+        if cmd == CMD_MAKE_DIR:
+            self.writes.append(bytes(data))
+            if self.filename:
+                self.dirs.add(self.filename)
+            self._finish(0)
+            return len(data)
+        if cmd == i2c_microsd.CMD_REMOVE_DIR:
+            self.writes.append(bytes(data))
+            self.dirs.discard(self.filename)
+            self._finish(0)
+            return len(data)
+        if cmd == i2c_microsd.CMD_REMOVE_FILE:
+            self.writes.append(bytes(data))
+            if self.filename in self.files:
+                del self.files[self.filename]
+                self._finish(0)
+            else:
+                self._finish(ST_ERR_CARD)
+            return len(data)
+        if cmd == i2c_microsd.CMD_APPEND_FILE:
+            self.writes.append(bytes(data))
+            chunk = bytes(data[1:])
+            self.files.setdefault(self.filename, bytearray()).extend(chunk)
+            self.result += len(chunk)
+            self._finish(0)
+            return len(data)
+        return super().writeto(addr, data, stop)
+
+
+def test_le64_helper():
+    assert _le64((1 << 40).to_bytes(8, "little") + b"\x00", 0) == (1 << 40)
+
+
+def test_seek_tell_offset_read_write_roundtrip():
+    bus = _SeekBus()
+    sd = I2CmicroSD(bus)
+    assert sd.open_write("/R.BIN")
+    assert sd.write(b"0123456789") == 10
+    assert sd.position() == 10  # write advances the cached cursor
+    assert sd.tell() == 10
+    assert sd.close()
+    assert sd.position() == 10  # cursor preserved across close
+    assert sd.tell() == 10
+    # A read handle is lazy: no READ is sent before the first read().
+    assert sd.open_read("/R.BIN")
+    assert not any(w[0] == CMD_READ for w in bus.writes)
+    assert sd.seek(5)
+    assert sd.tell() == 5
+    assert sd.read(4) == b"5678"
+    assert sd.close()
+
+    # Overwrite at a known offset on a read/write handle.
+    assert sd.open_read_write("/R.BIN")
+    assert sd.seek(2)
+    assert sd.write(b"AB") == 2
+    assert sd.close()
+    assert bytes(bus.files["/R.BIN"]) == b"01AB456789"
+
+    # Read past the end of the file: seek is allowed and read reports EOF.
+    assert sd.open_read("/R.BIN")
+    assert sd.read(4) == b"01AB"  # prime + drain part of the staged block
+    assert not sd.seek(0)  # active read stream is refused by the module
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert sd.close()
+    assert sd.open_read("/R.BIN")
+    assert sd.seek(1000)
+    assert sd.tell() == 1000
+    assert sd.read(4) == b""
+    assert sd.close()
+
+
+def test_seek_local_and_module_refusals():
+    bus = _SeekBus()
+    sd = I2CmicroSD(bus)
+    assert sd.capabilities() is not None
+    bus.writes.clear()
+    assert not sd.seek(0)  # no open file
+    assert sd.last_error == MicroSDExpError.NO_FILE
+    for bad in (-1, 1.5, True, "0", 1 << 64):
+        assert not sd.seek(bad), bad
+        assert sd.last_error == MicroSDExpError.INVALID, bad
+    assert not sd.seek(0, 1)
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert not sd.seek(0, "0")
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert bus.writes == [], "local reject reached the bus"
+
+    # Append handles refuse a seek.
+    assert sd.open_append("/APP.BIN")
+    assert not sd.seek(0)
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert not any(w[0] == CMD_SEEK for w in bus.writes)
+    assert sd.close()
+
+    # Both refusals are the module's decision over the wire.
+    assert sd.open_write("/W.BIN")
+    assert not sd.seek(1)  # write handle past EOF
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert sd.seek(0)  # offset == size is allowed
+    assert sd.close()
+
+    assert sd.open_write("/W.BIN")
+    assert sd.write(b"abc") == 3
+    assert sd.close()
+    assert sd.open_append("/W.BIN")
+    assert not sd.seek(1)
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert sd.close()
+
+
+def test_open_read_write_resume_clamp_and_new_path():
+    bus = _SeekBus(files={"/DATA.BIN": b"abcdefgh"})
+    sd = I2CmicroSD(bus)
+    # First open starts at 0 and clamps a tall saved cursor.
+    assert sd.open_read_write("/DATA.BIN")
+    assert not sd.seek(20)  # past EOF refused on a read/write handle
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert sd.seek(8)
+    assert sd.write(b"ij") == 2
+    assert sd.close()
+    assert bytes(bus.files["/DATA.BIN"]) == b"abcdefghij"
+    assert bus.cursor == 10
+
+    # Same path resumes from the preserved cursor, not truncating.
+    assert sd.open_read_write("/DATA.BIN")
+    assert sd.position() == 10
+    assert bytes(bus.files["/DATA.BIN"]) == b"abcdefghij"
+    assert sd.seek(3)
+    assert sd.write(b"XYZ") == 3
+    assert sd.close()
+    assert bytes(bus.files["/DATA.BIN"]) == b"abcXYZghij"
+
+    # A different path starts at 0 and is created without touching the old.
+    assert sd.open_read_write("/NEW.BIN")
+    assert sd.position() == 0
+    assert sd.write(b"new") == 3
+    assert sd.close()
+    assert bytes(bus.files["/NEW.BIN"]) == b"new"
+    assert bytes(bus.files["/DATA.BIN"]) == b"abcXYZghij"
+
+    # Resume clamps a saved cursor that is now beyond the file size.
+    assert sd.open_read("/DATA.BIN")
+    assert sd.seek(5000)
+    assert sd.close()
+    assert sd.open_read_write("/DATA.BIN")
+    assert sd.position() == 10
+    assert sd.close()
+
+
+def test_file_size64_present_missing_and_short():
+    bus = _SeekBus(files={"/BIG.BIN": b"1234567890"})
+    sd = I2CmicroSD(bus)
+    assert sd.capabilities() is not None
+    assert sd.file_size64_checked("/BIG.BIN") == (True, 10)
+    assert sd.file_size64("/BIG.BIN") == 10
+    assert sd.file_size64_checked("/MISSING.BIN") == (True, 0)
+    assert sd.last_error == MicroSDExpError.OK
+    bus.size_override["/BIG.BIN"] = (1 << 33) + 5
+    assert sd.file_size64_checked("/BIG.BIN") == (True, (1 << 33) + 5)
+    assert sd.file_size64("/BIG.BIN") == (1 << 33) + 5
+
+    bus.writes.clear()
+    assert sd.file_size64_checked("") == (False, 0)
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert bus.writes == [], "an invalid path reached the bus"
+
+    class _ShortSizeBus(_SeekBus):
+        def readfrom_mem(self, addr, cmd, n, addrsize=8):
+            if cmd == CMD_FILE_SIZE64:
+                return b"\x01\x02"
+            return super().readfrom_mem(addr, cmd, n, addrsize)
+
+    short = I2CmicroSD(_ShortSizeBus(files={"/A.BIN": b"abc"}))
+    assert short.file_size64_checked("/A.BIN") == (False, 0)
+    assert short.last_error == MicroSDExpError.INVALID
+
+
+def test_seek_capability_gate_and_raw_mode():
+    # Older firmware without bitmap A bits 2/3 is refused before the command.
+    bus = _SeekBus(files={"/A.BIN": b"abc"}, caps_a=0x09B00900)
+    sd = I2CmicroSD(bus)
+    assert sd.capabilities() is not None
+    bus.writes.clear()
+    assert not sd.open_read_write("/A.BIN")
+    assert sd.last_error == MicroSDExpError.UNSUPPORTED
+    assert not sd.file_size64_checked("/A.BIN")[0]
+    assert sd.last_error == MicroSDExpError.UNSUPPORTED
+    assert sd.tell() is None
+    assert sd.last_error == MicroSDExpError.UNSUPPORTED
+    assert sd.open_read("/A.BIN")
+    assert not sd.seek(0)
+    assert sd.last_error == MicroSDExpError.UNSUPPORTED
+    assert not any(w[0] in (CMD_SEEK, CMD_TELL, CMD_OPEN_RDWR, CMD_FILE_SIZE64)
+                   for w in bus.writes)
+
+    # Raw mode refuses every new file-tier call with WRONG_MODE locally.
+    raw_bus = _SeekBus(files={"/A.BIN": b"abc"}, storage_mode=1)
+    rsd = I2CmicroSD(raw_bus)
+    assert rsd.capabilities() is not None
+    raw_bus.writes.clear()
+    assert not rsd.open_read_write("/A.BIN")
+    assert rsd.last_error == MicroSDExpError.WRONG_MODE
+    assert rsd.tell() is None
+    assert rsd.last_error == MicroSDExpError.WRONG_MODE
+    assert not rsd.file_size64_checked("/A.BIN")[0]
+    assert rsd.last_error == MicroSDExpError.WRONG_MODE
+    assert rsd.seek(0) is False
+    assert rsd.last_error == MicroSDExpError.WRONG_MODE
+    assert raw_bus.writes == []
+
+
+def test_seek_tell_short_replies():
+    class _ShortTellBus(_SeekBus):
+        def readfrom_mem(self, addr, cmd, n, addrsize=8):
+            if cmd == CMD_TELL:
+                return b"\x01\x02\x03"
+            return super().readfrom_mem(addr, cmd, n, addrsize)
+
+    sd = I2CmicroSD(_ShortTellBus())
+    assert sd.tell() is None
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert sd.position() == 0
+    assert sd.last_error == MicroSDExpError.INVALID
+
+
+def test_position_cache_refresh_and_lazy_prime_failure():
+    bus = _SeekBus(files={"/A.BIN": b"0123456789"})
+    sd = I2CmicroSD(bus)
+    assert sd.open_read("/A.BIN")
+    assert sd.seek(3)
+    tells = bus.tells
+    assert sd.position() == 3
+    assert bus.tells == tells, "a fresh cursor cache must not read TELL"
+    # Simulate a 5 s idle gap: position() refreshes with TELL.
+    bus.cursor = 42
+    sd._cursor_ms -= 10000
+    assert sd.position() == 42
+    assert bus.tells == tells + 1
+
+    # A write on a read handle is refused before the first read().
+    assert sd.open_read("/A.BIN")
+    bus.writes.clear()
+    assert sd.write(b"x") == 0
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert not any(w[0] == 0x22 for w in bus.writes)
+
+    # A NACKed lazy prime releases the handle and reports NO_FILE.
+    assert sd.open_read("/A.BIN")
+    bus.nack_cmds = [CMD_READ]
+    assert sd.read(2) == b""
+    assert sd.last_error == MicroSDExpError.NO_FILE
+    assert not sd.file_open and not sd._read_started
+    assert any(w[0] == CMD_CLOSE_FLUSH for w in bus.writes)
+
+
+def test_open_file_wrapper_seek_tell():
+    bus = _SeekBus(files={"/F.BIN": b"abcdef"})
+    sd = I2CmicroSD(bus)
+    f = sd.open("/F.BIN", "r")
+    assert f is not None
+    assert f.seek(2)
+    assert f.tell() == 2
+    assert f.position() == 2
+    assert f.read(3) == b"cde"
+    assert f.close() is True
+    assert f.seek(0) is False  # closed wrapper
 
 
 if __name__ == "__main__":

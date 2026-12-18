@@ -138,10 +138,10 @@ column marks what this MicroPython port can actually call.
 |---|---|---|---|
 | 0 | `RENAME` | `0x3A` | no |
 | 1 | `ATOMIC_REPLACE` | `0x3B` | no |
-| 2 | `SEEK` | `0x3C` | no |
-| 3 | `TELL` | `0x3D` | no |
-| 4 | `PKT_CRC_MODE` | `0x3E` | no |
-| 5 | `PKT_CRC_RESULT` | `0x3F` | no |
+| 2 | `SEEK` | `0x3C` | **yes** — `seek()`; also gates `OPEN_RDWR` (`0x3E`, `open_read_write()`) and `FILE_SIZE64` (`0x3F`, `file_size64()`) |
+| 3 | `TELL` | `0x3D` | **yes** — `tell()` |
+| 4 | `PKT_CRC_MODE` | `0x57` (provisional) | no |
+| 5 | `PKT_CRC_RESULT` | `0x58` (provisional) | no |
 | 6 | `TRUNCATE` | `0x40` | no |
 | 7 | `STAT` | `0x41` | no |
 | 8 | `COPY` | `0x42` | bit query only |
@@ -168,22 +168,13 @@ column marks what this MicroPython port can actually call.
 
 ## Bitmap B — algorithms and modes
 
-Bits are numbered as positions in the 32-bit feature word, the same numbers the
-`supports()` constants use (bitmap B starts at bit 16):
-
-| Bit | Name | Meaning | In this port |
-|---|---|---|---|
-| 16 | `PKT_CRC16` | In-flight packet CRC-16/CCITT-FALSE | no |
-| 17 | `FILE_CRC32` | Whole-file CRC-32/ISO-HDLC | no |
-| 18 | `VERIFY_CRC16` | Verified-commit mode 1 | no |
-| 19 | `VERIFY_BYTE_COMPARE` | Verified-commit mode 2 | no |
-| 20 | `BLOCK_MODE_PERSIST` | EEPROM persistence for raw block mode | **yes** — required by `set_block_mode()` (bitmap B bit 4) |
-| 21 | `BLOCK_ERASE_IOCTL` | Block erase ioctl | no |
-| 22 | `UTF8_NAMES` | Non-ASCII UTF-8 paths accepted | no firmware sets it |
-| 23 | `TWO_OPEN_FILES` | Two simultaneous file handles | no (one handle here) |
-| 24 | `EXFAT` | exFAT filesystem support | transparent — module mounts the card |
-| 26 | `NEO_LOOP` | Bit-bang NeoPixel loop profile | no |
-| others | reserved | — | always 0; ignore, and never infer "unsupported" from one |
+Bitmap B uses the protocol reference's wire bit numbers: bit N is `1 << N` in
+`features_b` (`BLOCK_MODE_PERSIST` = bit 4, `UTF8_NAMES` = bit 6, `EXFAT` =
+bit 8, `NEO_LOOP` = bit 10). Check a bit with `supports_b(1 << N)` or
+`caps.features_b & (1 << N)`; the legacy `supports()` helper reaches bitmap B
+bit N at `1 << (16 + N)`. The
+[Protocol Reference](Protocol-Reference.md#capabilities-0x45) is the single
+owner of the complete bitmap table.
 
 ## Capabilities this port uses
 

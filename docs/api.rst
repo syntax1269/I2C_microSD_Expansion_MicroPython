@@ -32,10 +32,23 @@ Main class
 
    .. method:: supports(bit)
 
-      ``True`` when a feature bit is set. Values below ``1 << 16`` test bitmap A
-      (commands); larger values test bitmap B (algorithms and modes) with the
-      bit index shifted down by 16. Consequently ``1 << 24`` tests B8, not A24 —
-      use ``caps.features_a & (1 << 24)`` for high bitmap-A bits.
+      Legacy mask helper: ``True`` when a feature bit is set. Values below
+      ``1 << 16`` test bitmap A (commands); larger values test bitmap B
+      (algorithms and modes) with the bit index shifted down by 16.
+      Consequently ``1 << 24`` tests B8, not A24.
+
+   .. method:: supports_a(bit)
+
+      ``True`` when bitmap A bit ``bit`` is set, in wire numbering
+      (``supports_a(1 << 24)`` tests ``CARD_PRESENT``). Use this for bitmap A
+      bits 16..31, which ``supports()`` cannot address.
+
+   .. method:: supports_b(bit)
+
+      ``True`` when bitmap B bit ``bit`` is set, in wire numbering
+      (``supports_b(1 << 8)`` tests ``EXFAT``; ``supports_b(1 << 4)`` tests
+      ``BLOCK_MODE_PERSIST``). Masks at or above ``1 << 16`` return ``False``,
+      so a shifted ``supports()`` mask cannot silently test a reserved bit.
 
    .. method:: version()
 
@@ -208,10 +221,12 @@ Main class
 
       Switch between file mode (``0``) and raw block mode (``1``) with
       ``BLOCK_MODE`` (``0x53``). Requires the capability bits ``BLOCK_MODE``
-      (A23) and ``BLOCK_MODE_PERSIST`` (B4). Any open file is closed first;
-      the module flushes, persists the mode in EEPROM, rebuilds the capability
-      frame and reboots. The call waits for the reboot, refreshes the cached
-      capability frame and returns ``True`` when byte 21
+      (A23) and ``BLOCK_MODE_PERSIST`` (B4). Any open file is closed before a
+      real switch; a call with the module already in the requested mode is a
+      no-op and leaves an open file open. The module flushes, persists the
+      mode in EEPROM, rebuilds the capability frame and reboots. The call
+      waits for the reboot, refreshes the cached capability frame and returns
+      ``True`` when byte 21
       (``current_storage_mode``) equals ``mode``. The setting persists across
       power cycles. While raw mode is active the module file API is disabled
       (file calls fail with ``WRONG_MODE``) and the host owns the card; only
