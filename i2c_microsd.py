@@ -23,7 +23,7 @@ try:
 except ImportError:
     _IOBase = object
 
-__version__ = "1.0.15"
+__version__ = "1.0.19"
 
 DEFAULT_ADDRESS = 0x6E
 
@@ -83,14 +83,14 @@ CMD_REMOVE_FILE   = 0x0B
 # ---- Pin / housekeeping commands ------------------------------------------
 CMD_PA5_SET_MODE  = 0x10
 CMD_PA5_CONTROL   = 0x11
-CMD_PB2_SET_MODE  = 0x12
-CMD_PB2_CONTROL   = 0x13
-CMD_PB3_SET_MODE  = 0x14
-CMD_PB3_CONTROL   = 0x15
+CMD_PA6_SET_MODE  = 0x12
+CMD_PA6_CONTROL   = 0x13
+CMD_PA7_SET_MODE  = 0x14
+CMD_PA7_CONTROL   = 0x15
 CMD_I2C_SET_ADDR  = 0x16
 CMD_TEMP_READ     = 0x17
 CMD_ADC_READ_PA5  = 0x18
-CMD_ADC_READ_PB3  = 0x19  # always 0xFF: no ADC read command for ID 3
+CMD_ADC_READ_PA7  = 0x19  # always 0xFF: no ADC read command for ID 3
 CMD_SAVEEEPROM    = 0x1A
 CMD_PIN_STATE_READ = 0x1C
 CMD_FORMAT        = 0x28  # write: 1 B mode (0=auto, 1=force FAT, 2=force exFAT)
@@ -114,8 +114,8 @@ PIN_PA0 = 0
 PIN_PA1 = 1
 PIN_PA4 = 4
 PIN_PA5 = 5
-PIN_PB2 = 2
-PIN_PB3 = 3
+PIN_PA6 = 2
+PIN_PA7 = 3
 PIN_PF7 = 7  # reserved
 
 # Pin modes accepted by SET_MODE / reported by PIN_MODE_READ (0x1E).
@@ -124,8 +124,7 @@ PIN_MODE_PWM_OUTPUT = 1
 PIN_MODE_DIGITAL_INPUT = 2
 PIN_MODE_INPUT_PULLUP = 3
 PIN_MODE_ANALOG_INPUT = 4
-# CAPABILITIES byte 23 pin label schemes.
-PIN_NAME_SCHEME_PB2_PB3 = 0
+# CAPABILITIES byte 23 (pin label scheme; always six-pin PA6/PA7 names).
 PIN_NAME_SCHEME_PA6_PA7 = 1
 
 # ---- Bit-bang engine profiles ---------------------------------------------
@@ -260,16 +259,13 @@ class Capabilities:
         advertised = 0
         for mask in raw:
             advertised |= mask
+        self.pin_name_scheme = PIN_NAME_SCHEME_PA6_PA7
         if not advertised:
             if self.expansion_pin_count == 6:
-                self.pin_name_scheme = PIN_NAME_SCHEME_PA6_PA7
                 self.pin_valid_modes = _PIN_MODE_MASKS_SIX
             else:
-                self.pin_name_scheme = PIN_NAME_SCHEME_PB2_PB3
-                self.pin_valid_modes = _PIN_MODE_MASKS_THREE
+                self.pin_valid_modes = (0, 0, 0, 0, 0, 0)
         else:
-            self.pin_name_scheme = (b[23] if b[23] <= 1
-                                    else PIN_NAME_SCHEME_PB2_PB3)
             masks = []
             for i in range(6):
                 masks.append(raw[i] if i < self.expansion_pin_count else 0)
@@ -277,7 +273,7 @@ class Capabilities:
 
     def pin_names(self):
         """Pin names in PIN_MODE_READ wire order (six slots)."""
-        return _PIN_MODE_NAMES_BY_SCHEME[self.pin_name_scheme]
+        return _PIN_MODE_NAMES
 
     def pin_name(self, pin_id):
         """Resolved name of a logical pin ID, or None for an unknown ID."""
@@ -317,38 +313,33 @@ def _le64(b, off):
 
 
 # Pin mapping tables (mirror the CircuitPython/Qwiic ports).
-_PIN_IDS = (PIN_PA0, PIN_PA1, PIN_PA4, PIN_PA5, PIN_PB2, PIN_PB3)
+_PIN_IDS = (PIN_PA0, PIN_PA1, PIN_PA4, PIN_PA5, PIN_PA6, PIN_PA7)
 # Wire order of the 6-byte CMD_PIN_MODE_READ (0x1E) answer.
-_PIN_MODE_READ_ORDER = (PIN_PA5, PIN_PB2, PIN_PB3, PIN_PA0, PIN_PA1,
+_PIN_MODE_READ_ORDER = (PIN_PA5, PIN_PA6, PIN_PA7, PIN_PA0, PIN_PA1,
                         PIN_PA4)
-_PIN_MODE_NAMES_BY_SCHEME = (
-    ("PA5", "PB2", "PB3", "PA0", "PA1", "PA4"),
-    ("PA5", "PA6", "PA7", "PA0", "PA1", "PA4"),
-)
+_PIN_MODE_NAMES = ("PA5", "PA6", "PA7", "PA0", "PA1", "PA4")
 _PIN_MODE_LABELS = ("DIGITAL_OUTPUT", "PWM_OUTPUT", "DIGITAL_INPUT",
                     "INPUT_PULLUP", "ANALOG_INPUT")
 _PIN_ABSENT = 0xFF
-# Valid-mode masks for the six-pin and three-pin layouts, and the permissive
-# baseline used when the module does not implement CAPABILITIES.
+# Valid-mode masks for the six-pin layout and the permissive baseline used
+# when the module does not implement CAPABILITIES.
 _PIN_MODE_MASKS_SIX = (0x1F, 0x1D, 0x1D, 0x0D, 0x0F, 0x1F)
-_PIN_MODE_MASKS_THREE = (0x1F, 0x0F, 0x0F, 0x00, 0x00, 0x00)
-_PIN_MODE_MASKS_BASELINE = (0x1F, 0x1F, 0x1F, 0x0D, 0x0F, 0x1F)
-# Pins the bit-bang engine can drive: IDs 5, 2 and 3 (PA5 and the two
-# slot-dependent pins PB2/PB3 or PA6/PA7).
-_BITBANG_PINS = frozenset((PIN_PA5, PIN_PB2, PIN_PB3))
+_PIN_MODE_MASKS_BASELINE = (0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F)
+# Pins the bit-bang engine can drive: IDs 5, 2 and 3 (PA5, PA6, PA7).
+_BITBANG_PINS = frozenset((PIN_PA5, PIN_PA6, PIN_PA7))
 
 _PIN_MODE_CMD = {
     PIN_PA5: CMD_PA5_SET_MODE,
-    PIN_PB2: CMD_PB2_SET_MODE,
-    PIN_PB3: CMD_PB3_SET_MODE,
+    PIN_PA6: CMD_PA6_SET_MODE,
+    PIN_PA7: CMD_PA7_SET_MODE,
     PIN_PA0: CMD_PA0_SET_MODE,
     PIN_PA1: CMD_PA1_SET_MODE,
     PIN_PA4: CMD_PA4_SET_MODE,
 }
 _PIN_CONTROL_CMD = {
     PIN_PA5: CMD_PA5_CONTROL,
-    PIN_PB2: CMD_PB2_CONTROL,
-    PIN_PB3: CMD_PB3_CONTROL,
+    PIN_PA6: CMD_PA6_CONTROL,
+    PIN_PA7: CMD_PA7_CONTROL,
     PIN_PA0: CMD_PA0_CONTROL,
     PIN_PA1: CMD_PA1_CONTROL,
     PIN_PA4: CMD_PA4_CONTROL,
@@ -453,6 +444,7 @@ class I2CmicroSD:
         self._written = 0
         self._read_started = False
         self._read_only = False
+        self._can_read = False
         # Cursor cache: advisory only, the module is authoritative.
         self._cursor = 0
         self._cursor_valid = False
@@ -582,7 +574,7 @@ class I2CmicroSD:
         caps = self._ensure_caps()
         if caps is not None:
             return caps.pin_names()
-        return _PIN_MODE_NAMES_BY_SCHEME[PIN_NAME_SCHEME_PB2_PB3]
+        return _PIN_MODE_NAMES
 
     def pin_name(self, pin_id):
         """Resolved name of a logical pin ID, or None for an unknown ID."""
@@ -765,6 +757,7 @@ class I2CmicroSD:
         self._append_mode = False
         self._read_started = False
         self._read_only = False
+        self._can_read = False
         self._written = 0
         self._base_written = 0
         self._append_path = ""
@@ -860,6 +853,7 @@ class I2CmicroSD:
                 self._file_open = True
                 self._read_started = False
                 self._read_only = (cmd == CMD_OPEN_READ)
+                self._can_read = cmd in (CMD_OPEN_READ, CMD_OPEN_RDWR)
                 self._written = 0
                 if cmd == CMD_OPEN_RDWR:
                     # Same path resumes from the preserved cursor, a different
@@ -883,6 +877,11 @@ class I2CmicroSD:
         return self._open_via_cmd(CMD_OPEN_WRITE, path)
 
     def open_read(self, path):
+        """Open a file for reading; the first read() primes the stream.
+
+        Open completes without sending READ, so seek() may run before the
+        first read. A NACKed prime releases the handle with NO_FILE.
+        """
         if self._reject_raw_mode():
             return False
         return self._open_via_cmd(CMD_OPEN_READ, path)
@@ -1070,6 +1069,19 @@ class I2CmicroSD:
             time.sleep_ms(self.flow_poll_ms)
         return sent
 
+    def _prime_read(self):
+        """Prime the read stream; on NACK release and report NO_FILE."""
+        if self._read_started:
+            return True
+        if not self._write(CMD_READ, None, True):
+            self._write(CMD_CLOSE_FLUSH, None, True)
+            self._reset_file_state()
+            self.last_error = MicroSDExpError.NO_FILE
+            return False
+        self._read_started = True
+        self._cursor_valid = False  # prefetch advances the module cursor
+        return True
+
     def read(self, n):
         """Read up to n bytes. Returns bytes (short at EOF).
 
@@ -1084,16 +1096,8 @@ class I2CmicroSD:
             return b""
         if not self._file_open or n == 0:
             return b""
-        if not self._read_started:
-            if not self._write(CMD_READ, None, True):
-                # A NACKed prime is not a primed stream: release the module's
-                # one open file and report the failure, never an empty read.
-                self._write(CMD_CLOSE_FLUSH, None, True)
-                self._reset_file_state()
-                self.last_error = MicroSDExpError.NO_FILE
-                return b""
-            self._read_started = True
-            self._cursor_valid = False  # prefetch advances the module cursor
+        if not self._prime_read():
+            return b""
         out = None
         total = 0
         failed = False
@@ -1532,6 +1536,9 @@ class I2CmicroSD:
 
     def _legacy_op(self, cmd, path, want_result=False):
         """Legacy op: FILENAME write, cmd write, poll until opDone advances."""
+        if self._async_pending:
+            self.last_error = MicroSDExpError.INVALID
+            return (104, 0)   # local refusal: async operation pending
         payload = self._path_bytes(path)
         if payload is None:
             return (100, 0)
@@ -1632,6 +1639,9 @@ class I2CmicroSD:
         """
         if self._reject_raw_mode():
             return (False, 0)
+        if self._async_pending:
+            self.last_error = MicroSDExpError.INVALID
+            return (False, 0)
         payload = self._path_bytes(path)
         if payload is None:
             return (False, 0)
@@ -1678,6 +1688,9 @@ class I2CmicroSD:
         Stream: 'F'/'D' + NUL basename + 4 B size LE; 0xFF terminates.
         Returns a list of DirEntry (capped at max_entries)."""
         if self._reject_raw_mode():
+            return []
+        if self._async_pending:
+            self.last_error = MicroSDExpError.INVALID
             return []
         payload = self._path_bytes(path)
         if payload is None or max_entries == 0:
@@ -2066,8 +2079,7 @@ class I2CmicroSD:
         """Set PWM duty 0..255 on a pin already in PWM mode.
 
         PWM is valid only where the capability frame advertises mode 1: PA5,
-        PA1 and PA4 on the six-pin layout (PA6/PA7 have no PWM), and PA5,
-        PB2 and PB3 on the three-pin layout (PB3 is threshold-only).
+        PA1 and PA4. PA6, PA7 and PA0 have no PWM.
         """
         if (pin not in _PIN_CONTROL_CMD
                 or not self.pin_supports_mode(pin, PIN_MODE_PWM_OUTPUT)
@@ -2080,9 +2092,8 @@ class I2CmicroSD:
     def bitbang_set_mode(self, pin):
         """Select the bit-bang engine's data pin (ID 5, 2 or 3).
 
-        ID 5 is PA5; IDs 2 and 3 are PB2/PB3 on the three-pin layout and
-        PA6/PA7 on the six-pin layout. This only selects the pin; set its
-        direction with set_pin_mode(). A pin the engine cannot drive is
+        ID 5 is PA5; IDs 2 and 3 are PA6 and PA7. This only selects the pin;
+        set its direction with set_pin_mode(). A pin the engine cannot drive is
         refused with INVALID and no bus traffic.
         """
         if pin not in _BITBANG_PINS:
@@ -2164,6 +2175,7 @@ class I2CmicroSD:
         self._written = 0
         self._file_open = kind in (OP_OPEN_WRITE, OP_OPEN_READ)
         self._read_only = (kind == OP_OPEN_READ)
+        self._can_read = kind == OP_OPEN_READ
         if kind == OP_OPEN_WRITE:
             self._cursor = 0
             self._cursor_valid = True
@@ -2249,7 +2261,10 @@ class I2CmicroSD:
         token is single-consumer: polling it again returns the same code and
         reads no further frame, and a later operation's status cannot be
         reported for this one. A STATUS read that fails leaves the operation
-        pending, so the next poll can still see it finish.
+        pending, so the next poll can still see it finish. An OP_OPEN_READ
+        completion leaves the read stream unprimed so seek() can run before
+        the first read; read() or read_now() primes it, and a NACKed prime
+        releases the handle with NO_FILE.
         """
         if op.complete:
             return op.result
@@ -2275,17 +2290,15 @@ class I2CmicroSD:
             self._cursor_valid = True
             self._cursor_ms = time.ticks_ms()
         elif op.kind == OP_OPEN_READ:
+            # The stream is primed by the first read()/read_now(), not here,
+            # so seek() can run between open completion and the first read.
             self._base_written = st.result
-            if not self._write(CMD_READ):
-                # A NACKed prime is not a primed stream. Release the module's
-                # one open file and report the failure -- never ASYNC_OK.
-                self._write(CMD_CLOSE_FLUSH)
-                self._reset_file_state()
-                self.last_error = MicroSDExpError.NO_FILE
-                op.result = ASYNC_IOERR
-                return ASYNC_IOERR
-            self._read_started = True
-            self._cursor_valid = False
+            self._read_only = True
+            self._can_read = True
+            self._read_started = False
+            self._cursor = 0
+            self._cursor_valid = True
+            self._cursor_ms = time.ticks_ms()
         elif op.kind == OP_CLOSE:
             self._reset_file_state()
         if st.error == 0:
@@ -2338,8 +2351,10 @@ class I2CmicroSD:
         if not isinstance(n, int) or isinstance(n, bool) or n < 0:
             self.last_error = MicroSDExpError.INVALID
             return b""
-        if (n == 0 or not self._file_open or not self._read_started
+        if (n == 0 or not self._file_open or not self._can_read
                 or self._async_pending):
+            return b""
+        if not self._prime_read():
             return b""
         st = self.read_status()
         if st is None:
@@ -2377,6 +2392,7 @@ class I2CmicroSD:
         self._file_open = True
         self._read_started = False
         self._read_only = False
+        self._can_read = False
         self._cursor_valid = False
         self._written = 0
         self.last_error = MicroSDExpError.OK

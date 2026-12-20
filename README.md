@@ -41,7 +41,8 @@ use the same protocol.
   committed-data barrier: they return after the module reports the bytes
   written, so a clean restart sees them. That is not a power-failure
   transaction guarantee — the card can still be finishing internal flash work,
-  and a cut during a directory/FAT metadata update can damage the filesystem.
+  and a cut during a directory/FAT metadata update can damage the filesystem and
+  may require filesystem repair or a reformat.
   Use the staged, checksummed pattern in `examples/ex6_config_save_load.py` for
   settings that must survive an unclean cut.
 - **No heap, no `String`, no dependencies.** Just MicroPython's `machine` and
@@ -58,6 +59,8 @@ use the same protocol.
   Firmware with exFAT support can mount it and format it in mode `2`; mode `0`
   chooses FAT16/FAT32 up to 32 GiB and exFAT above 32 GiB.
 - Four connections: SDA, SCL, GND, and **one** supply — 3.3 V or 5 V.
+  SDA/SCL are translated for 3.3 V or 5 V bus logic; expansion pins are 3.3 V
+  logic and not 5 V tolerant (absolute maximum VDD + 0.3 V, 3.6 V at 3.3 V).
 
 ---
 
@@ -72,8 +75,10 @@ use the same protocol.
 
 - The module has 3.3 kΩ pull-ups fitted. If your board already has them, cut
   the module's underside traces instead of stacking resistors.
-- The expansion pins are 3.3 V logic. A 5 V WS2812B strip needs a level shifter
-  on its data input.
+- SDA/SCL accept 3.3 V or 5 V bus logic through the on-board translator.
+- Expansion pins (PA0, PA1, PA4, PA5, PA6, PA7) are direct 3.3 V MCU pins, are
+  **not 5 V tolerant**, and have an absolute maximum of VDD + 0.3 V (3.6 V at
+  3.3 V). A 5 V WS2812B strip needs a level shifter on its data input.
 - The default address is `0x6E`; modules can be re-addressed to `0x6A`–`0x6F`.
 - The bus clock belongs to your `machine.I2C(..., freq=...)` object: the driver
   never changes it, so several modules on that bus share one rate.
@@ -84,13 +89,26 @@ Full pinout and board notes: [docs/wiring.md](https://github.com/syntax1269/I2C_
 
 ## Install
 
-Copy the driver to the board's filesystem:
+`ports.json` in the umbrella repository is the authoritative release manifest.
+`setup.py`, `i2c_microsd.py` (`__version__`), `docs/conf.py` and `CHANGELOG.md`
+mirror it and are checked by `scripts/validate_versions.py`.
+
+The primary install path for a MicroPython board is the single driver file.
+Copy only `i2c_microsd.py` to the board's filesystem:
 
 ```sh
 mpremote connect <PORT> fs cp i2c_microsd.py :i2c_microsd.py
 ```
 
-Or add the repository to your `mip`/`manifest.py` dependencies.
+It has no dependency on any other file in this repository. For a host-side
+Python environment or to build the docs, install the package from the port
+directory:
+
+```sh
+pip install .
+```
+
+Optionally add the repository to your `mip`/`manifest.py` dependencies.
 
 Verify it landed:
 
@@ -180,7 +198,7 @@ APPEND operation and is committed before the next starts, so append mode needs
 no `sync()` or `close()`. A call that spans several chunks is **not
 transactional**: if the bus, card or power fails part-way, `append_file()`
 returns `False` and the chunks already committed stay in the file. Treat the
-result as a valid prefix, not an all-or-nothing write. Keep one record within
+result as a committed prefix, not an all-or-nothing write. Keep one record within
 one chunk, or add a length/checksum and validate on read.
 
 `write()` may accept fewer bytes than you offered. That is flow control, not an
@@ -210,7 +228,7 @@ It keeps the single-open-file rule, raises `OSError` on failure and rejects
 calls while the module reports raw storage mode. `mkfs` and `rename` raise
 `ENOTSUP`.
 
-**3. Raw block mode** — firmware with `RAW_READ_SECTOR (0x50)`,
+**3. Raw block mode** — see the [raw block mode guide](https://github.com/syntax1269/I2C-microSD-Expansion/blob/main/docs/raw-block-mode.md) for commands, persistence, recovery and warnings. Firmware with `RAW_READ_SECTOR (0x50)`,
 `RAW_WRITE_SECTOR (0x51)` and `BLOCK_MODE (0x53)` can expose the card as
 512-byte sectors instead of a filesystem. Read capability byte 21 first:
 `0` is file mode, `1` is raw block mode. While raw mode is active, the
@@ -322,23 +340,29 @@ Modes apply immediately in RAM; the module never writes EEPROM on a mode
 change. `save_pin_mode()` persists the modes and the I²C address when your
 configuration is final.
 
-The board exposes one of two pin layouts. Read the names and valid modes from
+The six-pin layout is the only supported layout. Read the valid modes from
 the capability frame rather than assuming them from a logical ID:
 
-| Layout | Pins (wire slots 0..5) | Valid modes |
+| Pin | Logical ID | Valid modes |
 |---|---|---|
-| Three-pin | PA5, PB2, PB3 | PA5: all five modes and ADC read. PB2: digital + PWM. PB3: digital + PWM (threshold-only). PA0/PA1/PA4 absent. |
-| Six-pin | PA5, PA6, PA7, PA0, PA1, PA4 | PA5 and PA4: all five modes and ADC read. PA6 and PA7: digital + analog input, no PWM. PA0: digital only. PA1: digital + PWM. |
+| PA5 | `5` | all five modes and ADC read |
+| PA6 | `2` | digital + analog input, no PWM |
+| PA7 | `3` | digital + analog input, no PWM |
+| PA0 | `0` | digital only |
+| PA1 | `1` | digital + PWM |
+| PA4 | `4` | all five modes and ADC read |
 
-`PB2` and `PB3` are the legacy command names for logical pin IDs 2 and 3; on
-the six-pin layout IDs 2 and 3 are physical pins PA6 and PA7. ADC read commands
-exist for PA5 and PA4 only — PA6/PA7 analog input has no read command in this
-protocol. `Capabilities` exposes `pin_names()`, `pin_name(pin_id)`,
-`pin_valid_modes` and `pin_supports_mode(pin_id, mode)`; the driver's
-`pin_names()`, `pin_name()`, `pin_mode_mask()` and `pin_supports_mode()` use the
-same resolved table. `set_pin_mode()`, `pwm_write()` and `adc_pin()` reject a
-mode the pin does not advertise before any bus traffic. Firmware that leaves
-bytes 23–29 zero uses the protocol fallback by `expansion_pin_count`.
+IDs 2 and 3 are physical pins PA6 and PA7. ADC read commands exist for PA5 and
+PA4 only — PA6/PA7 analog input has no read command in this protocol.
+`Capabilities` exposes `pin_names()`, `pin_name(pin_id)`, `pin_valid_modes`
+and `pin_supports_mode(pin_id, mode)`; the driver's `pin_names()`,
+`pin_name()`, `pin_mode_mask()` and `pin_supports_mode()` use the same table.
+`set_pin_mode()`, `pwm_write()` and `adc_pin()` reject a mode the pin does not
+advertise before any bus traffic. `pin_name_scheme` is always `1`. Firmware
+that leaves bytes 23–29 zero uses the protocol fallback by
+`expansion_pin_count`: 6 uses the six-pin masks and any other count reports
+every pin absent. Without a valid capability frame, scheme `1` and mask `1F`
+for every slot allow modes 0..4 locally, and the module remains the authority.
 
 ### WS2812B strips
 
@@ -370,7 +394,11 @@ it, so a second `poll_op()` on the same `AsyncOp` returns the same code and
 reads no further frame, and a failed STATUS read answers `ASYNC_IOERR` with the
 operation still pending. `write_now()` / `read_now()` move only what fits right
 now, and `committed_bytes()` reports progress. One async operation may be
-pending at a time.
+pending at a time. While an async operation is pending, synchronous queries and
+`list_dir()` are refused locally with `INVALID` and send no bus traffic.
+`begin_open_read()` completes without sending `READ`; the first `read()` or
+`read_now()` primes the stream, so `seek()` may run after `poll_op()` returns
+`ASYNC_OK`. A NACKed prime releases the handle with `NO_FILE`.
 
 ---
 
@@ -424,13 +452,21 @@ mpremote connect <PORT> run examples/ex0_quickstart.py
 ## Tests
 
 The driver's pure-Python logic is covered by host-side tests that need no
-hardware:
+hardware. From `ports/MicroPython` run:
 
 ```sh
-python -m pytest tests
+PYTHONPATH=. python tests/test_driver.py
+PYTHONPATH=. python -m unittest tests/test_single_file_install.py -v
 ```
 
-The suite stubs `machine` and `time`, so it runs on desktop CPython.
+The driver suite stubs `machine` and `time`, so it runs on desktop CPython.
+It covers capability fallback and raw-mode guards, timeout scaling and retry,
+status and recovery paths, file positioning, append and one-shot helpers, the
+VFS facade, raw block-device access, pins and bit-bang commands. The
+single-file test copies only `i2c_microsd.py` into a clean temporary directory,
+imports it in a subprocess with a minimal `machine` stub and checks the
+version and public entry points. The shared scenario names are mapped by
+`tests/conformance/run.py`; see `protocol/conformance.md`.
 
 ---
 
