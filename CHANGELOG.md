@@ -2,6 +2,21 @@
 
 All notable changes to the MicroPython port are documented here.
 
+## [1.0.21] - 2026-12-21
+
+### Fixed
+
+- Advertised non-zero pin masks are kept for all six slots regardless of
+  `expansion_pin_count`; the capability scheme is normalized to `1`.
+
+## [1.0.20] - 2026-12-21
+
+### Fixed
+
+- Synchronous `open_write()`, `open_read()`, `open_read_write()`, `seek()`,
+  `close()` and `format()` refuse locally with `INVALID` while an async
+  operation is pending, without sending bus traffic or clearing pending state.
+
 ## [1.0.19] - 2026-12-19
 
 ### Changed

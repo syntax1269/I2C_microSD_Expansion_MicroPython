@@ -856,12 +856,46 @@ def test_pending_async_refuses_legacy_queries():
     assert sd.last_error == MicroSDExpError.INVALID
     assert sd.list_dir("/") == []
     assert sd.last_error == MicroSDExpError.INVALID
+    for call in (
+        lambda: sd.open_write("/OTHER.TXT"),
+        lambda: sd.open_read("/OTHER.TXT"),
+        lambda: sd.open_read_write("/OTHER.TXT"),
+        lambda: sd.seek(0),
+        lambda: sd.format(0),
+        lambda: sd.close(),
+    ):
+        assert call() is False
+        assert sd.last_error == MicroSDExpError.INVALID
     assert (len(bus.writes), len(bus.reads)) == before
     assert sd._async_pending
     # The held op is still the one that completes; its latch is intact.
     bus.status_seq = [_status_frame(op_done=6, state=ST_COMPLETE)]
     assert sd.poll_op(op) == ASYNC_OK
     assert not sd._async_pending and sd.file_open
+
+
+def test_pending_async_refuses_sync_file_ops():
+    """Pending async op refuses sync open/seek/format/close without traffic."""
+    bus = _FakeBus(status_seq=[_status_frame(op_done=5)])
+    sd = I2CmicroSD(bus)
+    op = AsyncOp()
+    assert sd.begin_open_write("/PENDING.TXT", op)
+    assert sd.poll_op(op) == ASYNC_BUSY
+    before = (len(bus.writes), len(bus.reads))
+    for call in (
+        lambda: sd.open_write("/X.TXT"),
+        lambda: sd.open_read("/X.TXT"),
+        lambda: sd.open_read_write("/X.TXT"),
+        lambda: sd.seek(0),
+        lambda: sd.format(0),
+        lambda: sd.close(),
+    ):
+        assert call() is False
+        assert sd.last_error == MicroSDExpError.INVALID
+    assert (len(bus.writes), len(bus.reads)) == before
+    assert sd._async_pending
+    bus.status_seq = [_status_frame(op_done=6, state=ST_COMPLETE)]
+    assert sd.poll_op(op) == ASYNC_OK
 
 
 def test_format_mode_is_validated():
@@ -1866,6 +1900,16 @@ def test_capability_malformed_and_reserved():
     assert not caps.features_b & (1 << 4)
     assert caps.pin_supports_mode(PIN_PA6, PIN_MODE_PWM_OUTPUT) is False
 
+    # Non-zero masks win over pin count; any scheme byte normalizes to 1.
+    edge_masks = (0x1F, 0x1D, 0x0F, 0x07, 0x03, 0x01)
+    edge = build_frame(pin_count=2, pin_name_scheme=7, pin_masks=edge_masks)
+    bus = _FakeBus(responses={CMD_CAPABILITIES: edge})
+    sd = I2CmicroSD(bus)
+    caps = sd.capabilities()
+    assert caps is not None
+    assert caps.pin_name_scheme == PIN_NAME_SCHEME_PA6_PA7
+    assert caps.pin_valid_modes == edge_masks
+
     # Absent optional bits refuse raw access locally with no bus write.
     for mode, expected in ((0, MicroSDExpError.WRONG_MODE),
                            (1, MicroSDExpError.UNSUPPORTED)):
@@ -1880,6 +1924,15 @@ def test_capability_malformed_and_reserved():
         assert sd.raw_read_sector(0) is None
         assert sd.last_error == expected
         assert bus.writes == []
+
+
+def test_advertised_pin_masks_ignore_pin_count():
+    masks = (0x1F, 0x1D, 0x0F, 0x07, 0x03, 0x01)
+    caps = Capabilities(build_frame(pin_count=2, pin_name_scheme=7, pin_masks=masks))
+    assert caps.pin_name_scheme == PIN_NAME_SCHEME_PA6_PA7
+    assert caps.pin_valid_modes == masks
+    assert caps.pin_mode_mask(PIN_PA0) == 0x07
+    assert caps.pin_mode_mask(PIN_PA4) == 0x01
 
 
 def test_shared_path_semantics():
@@ -2066,6 +2119,11 @@ def test_scenario_timeout_retry():
     assert sd.last_error == MicroSDExpError.TIMEOUT
     state[0] = _St(7)
     assert sd._wait_op(0, timeout_ms=50) == 0
+
+
+def test_scenario_pending_query_refusal():
+    """pending-query-refusal: pending async op refuses queries and sync file calls."""
+    test_pending_async_refuses_legacy_queries()
 
 
 def test_scenario_malformed_stream():
