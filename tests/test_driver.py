@@ -46,7 +46,8 @@ from i2c_microsd import (  # noqa: E402
     CMD_BITBANG_CLEAR, CMD_CLOSE_FLUSH, CMD_FORMAT, CMD_REBOOT, CMD_CAPABILITIES,
     CMD_SEEK, CMD_TELL, CMD_OPEN_RDWR, CMD_FILE_SIZE64, CMD_OPEN_WRITE,
     SEEK_ORIGIN_START, CAP_FEAT_SEEK, CAP_FEAT_TELL,
-    PIN_PA4, PIN_PA6, PIN_PA7, ST_COMPLETE, ST_ERR_CARD, ST_ERR_OPEN, ST_ERROR,
+    PIN_PA4, PIN_PA6, PIN_PA7, ST_IDLE, ST_TX_READY, ST_COMPLETE, ST_ERR_CARD,
+    ST_ERR_OPEN, ST_ERROR,
 )
 
 
@@ -233,7 +234,7 @@ class _FakeBus:
         return len(data)
 
 
-def _status_frame(op_done=0, state=0, error=0, rx_free=0, tx_avail=0,
+def _status_frame(op_done=0, state=ST_COMPLETE, error=0, rx_free=0, tx_avail=0,
                   result=0):
     b = bytearray(12)
     b[0] = 2
@@ -840,8 +841,13 @@ def test_async_read_now_primes_lazily():
 
 def test_pending_async_refuses_legacy_queries():
     """While an async op is pending, legacy queries refuse locally."""
-    bus = _FakeBus(status_seq=[_status_frame(op_done=5)])
+    caps = build_frame(
+        features_a=i2c_microsd.CAP_FEAT_BLOCK_MODE,
+        features_b=i2c_microsd.CAP_FEAT_BLOCK_MODE_PERSIST)
+    bus = _FakeBus(responses={CMD_CAPABILITIES: caps},
+                   status_seq=[_status_frame(op_done=5)])
     sd = I2CmicroSD(bus)
+    assert sd.capabilities() is not None
     op = AsyncOp()
     assert sd.begin_open_write("/PENDING.TXT", op)
     assert sd.poll_op(op) == ASYNC_BUSY
@@ -862,6 +868,7 @@ def test_pending_async_refuses_legacy_queries():
         lambda: sd.open_read_write("/OTHER.TXT"),
         lambda: sd.seek(0),
         lambda: sd.format(0),
+        lambda: sd.set_block_mode(0),
         lambda: sd.close(),
     ):
         assert call() is False
@@ -2100,6 +2107,26 @@ def test_scenario_multiple_addresses():
     assert sd2.open_read("/TWO.TXT")
     assert sd2.read(8) == b"two"
     assert sd2.close()
+
+
+def test_wait_helpers_ignore_reboot():
+    sd = I2CmicroSD(_FakeBus())
+
+    class _St:
+        def __init__(self, done, state=ST_COMPLETE, error=0):
+            self.op_done = done
+            self.state = state
+            self.error = error
+
+    state = [_St(0, ST_IDLE)]
+    sd.read_status = lambda: state[0]
+    assert sd._wait_op(41, timeout_ms=5) == -1
+    assert sd.last_error == MicroSDExpError.TIMEOUT
+    assert sd._wait_raw_op(41, timeout_ms=5) == -1
+    state[0] = _St(42, ST_COMPLETE)
+    assert sd._wait_op(41, timeout_ms=50) == 0
+    state[0] = _St(42, ST_TX_READY)
+    assert sd._wait_raw_op(41, timeout_ms=50) == 0
 
 
 def test_scenario_timeout_retry():
