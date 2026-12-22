@@ -17,7 +17,8 @@ code you write here maps directly to the
 [CircuitPython](https://github.com/syntax1269/I2C_microSD_Expansion_CircuitPython)
 and [Qwiic Python](https://github.com/syntax1269/I2C_microSD_Expansion_Qwiic_Py)
 ports. The [ESP-IDF](https://github.com/syntax1269/I2C_microSD_Expansion_ESP-IDF)
-and [Zephyr](https://github.com/syntax1269/I2C_microSD_Expansion_Zephyr) ports
+and [Zephyr](https://github.com/syntax1269/I2C_microSD_Expansion_Zephyr) and
+[ESPHome](https://github.com/syntax1269/I2C-microSD-Expansion_ESPHome) ports
 use the same protocol.
 
 **Where to buy:** the assembled [I²C microSD Expansion Module](https://www.tindie.com/products/uniquediscoveries/i2c-microsd-expansion-module/) is available from Unique Discoveries on Tindie.
@@ -39,10 +40,16 @@ use the same protocol.
   and 5 V bus logic.
 - **One file open per module, by design.** `sync()` and `close()` are a
   committed-data barrier: they return after the module reports the bytes
-  written, so a clean restart sees them. That is not a power-failure
-  transaction guarantee — the card can still be finishing internal flash work,
-  and a cut during a directory/FAT metadata update can damage the filesystem and
-  may require filesystem repair or a reformat.
+  written, so a clean restart sees them. `sync()` waits without closing; with a
+  writable streaming handle and zero bytes written in the session it returns
+  `True` without polling and keeps a latched error, and while an async
+  operation is pending it refuses with `INVALID`. In revision 2, metadata
+  queries (`exists`, `is_directory`, `file_size`, `file_size64`) refuse locally
+  with `INVALID` while a writable streaming handle is open so they cannot
+  replace the commit counter; read-only and append handles may query. That is
+  not a power-failure transaction guarantee — the card can still be finishing
+  internal flash work, and a cut during a directory/FAT metadata update can
+  damage the filesystem and may require filesystem repair or a reformat.
   Use the staged, checksummed pattern in `examples/ex6_config_save_load.py` for
   settings that must survive an unclean cut.
 - **No heap, no `String`, no dependencies.** Just MicroPython's `machine` and
@@ -529,3 +536,8 @@ This port is owned and maintained solely by [syntax1269](https://github.com/synt
 ## License
 
 MIT — see [LICENSE](https://github.com/syntax1269/I2C_microSD_Expansion_MicroPython/blob/main/LICENSE). Not affiliated with the SD Association.
+
+
+## Ownership and concurrency
+
+Multiple modules at different addresses on one bus are supported with separate `I2CmicroSD` instances. One active host controller owns each module/address; one active file session and one async operation are allowed per module. The library supplies no shared-bus lock across instances: serialize bus access across tasks/threads and IRQ handlers, never call from an ISR, and do not make concurrent or reentrant calls on the same instance. See the [central contract](https://github.com/syntax1269/I2C-microSD-Expansion/blob/main/docs/concurrency-and-ownership.md) for the per-port matrix.

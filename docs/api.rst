@@ -89,7 +89,11 @@ Main class
 
    .. method:: sync()
 
-      Wait until every accepted byte is committed to the card.
+      Wait until every accepted byte is committed to the card without closing.
+      With a writable streaming handle and zero bytes written in this session,
+      returns ``True`` without polling and keeps a latched error. While an async
+      operation is pending, returns ``False`` with ``INVALID`` and sends no
+      transaction.
 
    .. method:: close()
 
@@ -144,7 +148,11 @@ Main class
    .. method:: exists_checked(path) / file_size_checked(path) / is_directory_checked(path)
 
       Return ``(ok, value)`` so a failed transaction is distinguishable from a
-      negative answer.
+      negative answer. In revision 2 these metadata queries, and
+      ``file_size64_checked()``, refuse locally with ``INVALID`` and no I²C
+      traffic while a writable streaming handle is open so they cannot replace
+      the commit counter in ``STATUS.result``. Read-only and append handles may
+      query; queries leave the file cursor and read stream intact.
 
    .. method:: exists(path) / file_size(path) / is_directory(path)
 
@@ -398,6 +406,35 @@ Value objects
 
 .. class:: I2CmicroSDVfs(microsd_dev)
 
+   **VFS support table**
+
+   ======================================  ==========================================
+   Operation                               Contract
+   ======================================  ==========================================
+   ``mount(readonly=False, mkfs=False)``   ``mkfs`` -> ``ENOTSUP``; open file -> ``EMFILE``; raw mode -> ``EINVAL``
+   ``umount()``                            closes an open handle and releases the guard
+   ``open(path, mode)``                    ``r/rb/w/wb/a/ab``; other -> ``EINVAL``; read-only write -> ``EROFS``; second open -> ``EMFILE``; raw mode -> ``EINVAL``
+   ``ilistdir`` / ``listdir``              supported; raw mode -> ``EINVAL``
+   ``stat`` / ``statvfs``                  supported; missing -> ``ENOENT``; unmounted -> ``EIO``; raw mode -> ``EINVAL``
+   ``mkdir`` / ``remove`` / ``rmdir``      supported; raw mode -> ``EINVAL``
+   ``rename``                              always ``ENOTSUP``
+   ``sync``                                syncs write-open handle; failure -> ``EIO``; raw mode -> ``EINVAL``
+   ``ioctl(1/2/3)``                        mode check / unmount / sync; other -> ``ENOTSUP``
+   File handle                             ``read``, ``readinto``, ``write``, ``flush``, ``close``, context manager; one open file
+   ======================================  ==========================================
+
+   Exception mapping: ``ENOENT`` missing file/no card, ``EROFS`` read-only
+   mount, ``EMFILE`` second open/busy, ``ENOTSUP`` rename/mkfs/ioctl, ``EIO``
+   driver/bus/sync/flush/close failure, ``EINVAL`` raw mode/invalid mode/path.
+   A failed ``flush`` or ``close`` raises ``EIO``, marks the handle closed and
+   releases the host guard; data beyond the committed prefix is not guaranteed,
+   so reopen and verify before retrying. ``VFS.sync()`` only syncs write-open
+   handles; append ``flush()`` is a no-op because append chunks commit
+   independently. Stream ``ioctl`` supports 1 (flush), 3 (poll), 4 (close) and
+   11 (buffer size); facade ``ioctl`` supports 1, 2 and 3. The facade can be
+   mounted with ``vfs.mount()`` or called directly. See the
+   `shared VFS facade contract <https://github.com/syntax1269/I2C-microSD-Expansion/blob/main/docs/vfs-facade.md>`_.
+
    VFS-style facade over an ``I2CmicroSD`` instance. It provides
    ``mount(readonly=False, mkfs=False)``, ``umount()``, ``open(path, mode)``
    (``r``/``rb``/``w``/``wb``/``a``/``ab``), ``ilistdir()``, ``listdir()``,
@@ -486,3 +523,9 @@ Module constants
 The remaining ``CMD_*`` constants name wire commands that this driver does not
 wrap; they are provided for direct-I²C work and for reading the protocol
 reference.
+
+
+Ownership and concurrency
+-------------------------
+
+Multiple modules at different addresses on one bus are supported with separate ``I2CmicroSD`` instances. One active host controller owns each module/address; one active file session and one async operation are allowed per module. The library supplies no shared-bus lock across instances: serialize bus access across tasks/threads and IRQ handlers, never call from an ISR, and do not make concurrent or reentrant calls on the same instance. See the shared contract in ``docs/concurrency-and-ownership.md``.
