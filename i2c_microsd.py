@@ -23,7 +23,7 @@ try:
 except ImportError:
     _IOBase = object
 
-__version__ = "1.0.23"
+__version__ = "1.0.24"
 
 DEFAULT_ADDRESS = 0x6E
 
@@ -1634,7 +1634,8 @@ class I2CmicroSD:
     def _reject_metadata_query_during_write(self):
         """Refuse metadata queries while a writable stream owns the latch."""
         if (self._file_open and not self._append_mode
-                and not self._read_only and not self._read_started):
+                and not self._read_only
+                and not (self._read_started and self._written == 0)):
             self.last_error = MicroSDExpError.INVALID
             return True
         return False
@@ -2835,17 +2836,17 @@ class I2CmicroSDVfs:
             return (_VFS_S_IFDIR, 0, 0, 1, 0, 0, 0, 0, 0, 0)
         ok, exists = self.dev.exists_checked(p)
         if not ok:
-            self._raise_io_error()
+            raise OSError(_VFS_EIO, "exists query failed")
         if not exists:
             raise OSError(_VFS_ENOENT)
         ok, is_dir = self.dev.is_directory_checked(p)
         if not ok:
-            self._raise_io_error()
+            raise OSError(_VFS_EIO, "directory query failed")
         size = 0
         if not is_dir:
             ok, size = self.dev.file_size_checked(p)
             if not ok:
-                self._raise_io_error()
+                raise OSError(_VFS_EIO, "size query failed")
         mode = _VFS_S_IFDIR if is_dir else _VFS_S_IFREG
         return (mode, 0, 0, 1, 0, 0, size, 0, 0, 0)
 

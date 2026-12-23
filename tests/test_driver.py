@@ -882,6 +882,28 @@ def test_metadata_queries_refused_during_write_session():
     assert sd.close() is True
 
 
+def test_metadata_queries_refused_after_write_then_read():
+    """Write-then-read is still a writable session for the query guard."""
+    bus = _VfsBus(files={"/RW.TXT": b"S" * 16})
+    sd = I2CmicroSD(bus)
+    assert sd.open_read_write("/RW.TXT") is True
+    assert sd.write(b"W" * 100) == 100
+    assert sd.seek(0) is True
+    assert len(sd.read(8)) == 8
+    before = len(bus.writes)
+    assert sd.exists_checked("/OTHER.BIN") == (False, False)
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert sd.file_size_checked("/OTHER.BIN") == (False, 0)
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert sd.file_size64_checked("/OTHER.BIN") == (False, 0)
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert sd.is_directory_checked("/OTHER.BIN") == (False, False)
+    assert sd.last_error == MicroSDExpError.INVALID
+    assert len(bus.writes) == before
+    assert sd.sync() is True
+    assert sd.close() is True
+
+
 def test_metadata_queries_allowed_on_read_and_after_failed_query():
     bus = _VfsBus(files={"/READ.TXT": b"READ"})
     sd = I2CmicroSD(bus)
@@ -1394,6 +1416,34 @@ def test_vfs_read_open_query_failure_leaves_no_session():
             assert f.read() == b"hello"
         assert not sd.file_open and not vfs._file_in_use
         vfs.umount()
+
+
+def test_vfs_stat_refused_during_write_session():
+    bus = _VfsBus(files={"/OTHER.TXT": b"x"})
+    sd = I2CmicroSD(bus)
+    vfs = I2CmicroSDVfs(sd)
+    vfs.mount()
+    handle = vfs.open("/W.TXT", "w")
+    assert handle.write(b"AB") == 2
+    try:
+        vfs.stat("/OTHER.TXT")
+    except OSError as exc:
+        assert exc.args[0] == 5, exc.args
+    else:
+        raise AssertionError("stat did not raise EIO during write session")
+    handle.close()
+    assert sd.open_read_write("/W.TXT")
+    assert sd.write(b"CD") == 2
+    assert sd.seek(0)
+    assert len(sd.read(2)) == 2
+    try:
+        vfs.stat("/OTHER.TXT")
+    except OSError as exc:
+        assert exc.args[0] == 5, exc.args
+    else:
+        raise AssertionError("stat did not raise EIO after write-then-read")
+    assert sd.close()
+    assert vfs.stat("/OTHER.TXT")[0] == 0x8000
 
 
 def test_vfs_raw_mode_guard():
@@ -2344,6 +2394,11 @@ def test_scenario_metadata_query_guard():
     """metadata-query-guard: writable stream refuses metadata queries locally."""
     test_metadata_queries_refused_during_write_session()
     test_metadata_queries_allowed_on_read_and_after_failed_query()
+
+
+def test_scenario_write_then_read_guard():
+    """write-then-read-guard: write-then-read session keeps the query guard and commit wait."""
+    test_metadata_queries_refused_after_write_then_read()
 
 
 def test_scenario_zero_write_sync():
