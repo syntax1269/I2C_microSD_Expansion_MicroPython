@@ -316,7 +316,8 @@ locally with `INVALID` and no I²C traffic while a writable streaming session is
 open (a file opened for write or read/write, not append, not read-only and not
 an active read-only stream). This keeps the commit counter in `STATUS.result`
 unambiguous for `sync()`. A query on a read-only handle, an append handle, or
-after the read stream has taken over the handle is allowed. This is a host-side
+after a pure read stream (a read stream with zero bytes written in the session)
+has taken over the handle is allowed. This is a host-side
 guard; the wire protocol and revision number are unchanged, and a future
 revision may separate the commit counter from the generic query latch.
 
@@ -419,8 +420,10 @@ advance, then read `result`.
   reporting success. If no bytes were written in the current streaming write
   session and an error is already latched (for example from a refused seek),
   `sync()` returns success without polling and keeps the latched error; `close()`
-  still performs the close barrier. While an asynchronous operation is pending,
-  `sync()` refuses locally with `INVALID` and sends no transaction.
+  still performs the close barrier. With no open file session, `CLOSE_FLUSH`
+  succeeds without effect: it advances `opDone` and reports state `COMPLETE`
+  with error `NONE`. While an asynchronous operation is pending, `sync()` refuses
+  locally with `INVALID` and sends no transaction.
 - A successful commit means the module has written and closed its side of the
   file. It is not a power-failure transaction guarantee: the SD card may still
   be finishing internal flash programming, and power loss during a directory or
